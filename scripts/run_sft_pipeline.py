@@ -12,9 +12,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import sys
+import time
 from typing import Any
 import zipfile
 import torch
@@ -71,6 +73,7 @@ def clean_instruction_samples(samples: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def main() -> None:
+    sft_start_time = time.time()
     parser = argparse.ArgumentParser(description="VEYRA-INSTRUCT: Supervised Fine-Tuning Pipeline")
     parser.add_argument("--base-checkpoint", default=None, help="Path to pretrained base checkpoint")
     parser.add_argument("--tokenizer", default="data/tokenizer", help="Path to tokenizer directory")
@@ -90,6 +93,12 @@ def main() -> None:
         else "checkpoints/veyra_instruct_125m"
     )
     parser.add_argument("--output-dir", default=default_output)
+    parser.add_argument(
+        "--max-hours",
+        type=float,
+        default=10.5,
+        help="Max wall-clock runtime in hours (including dataset download) before graceful checkpoint, zip, and exit (default: 10.5 for Kaggle 12h limit)",
+    )
     parser.add_argument(
         "--allow-random-init",
         action="store_true",
@@ -217,6 +226,15 @@ def main() -> None:
     print(f"  Prepared {len(dataset):,} prompt-masked training sequences (max_length={max_length}).")
 
     # 4. Run SFT Trainer
+    max_time_seconds: float | None = None
+    if args.max_hours:
+        elapsed_setup = time.time() - sft_start_time
+        remaining = int(args.max_hours * 3600) - int(elapsed_setup)
+        if remaining < 60:
+            raise SystemExit(
+                f"SFT setup used {elapsed_setup / 60:.1f} min, leaving < 1 min of --max-hours {args.max_hours}."
+            )
+        max_time_seconds = float(remaining)
     precision = "float16" if torch.cuda.is_available() else "float32"
     trainer = SFTTrainer(
         model=model,
@@ -229,6 +247,7 @@ def main() -> None:
         gradient_accumulation_steps=4,
         precision=precision,
         eval_interval=100 if val_dataset else 0,
+        max_time_seconds=max_time_seconds,
     )
     results = trainer.train()
     print(f"  SFT Training Finished! Checkpoint saved to: {results['checkpoint']}")
@@ -262,9 +281,11 @@ def main() -> None:
                 zf.write(f, arcname=f.relative_to(release_dir))
 
     size_mb = zip_path.stat().st_size / (1024 * 1024)
+    total_elapsed_h = (time.time() - sft_start_time) / 3600
     print("\n" + "=" * 70)
-    print("  VEYRA-INSTRUCT MODEL PACKAGED FOR DOWNLOAD!")
-    print(f"  File : {zip_path.resolve()} ({size_mb:.2f} MB)")
+    print("  >>> SAFE EXIT: DOWNLOAD VEYRA-INSTRUCT ZIP NOW <<<")
+    print(f"  Completed at (UTC) : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} (elapsed {total_elapsed_h:.2f}h)")
+    print(f"  File               : {zip_path.resolve()} ({size_mb:.2f} MB)")
     print(f"  Extract into checkpoints/{output_dir.name}/ or point provider config at it.")
     print("=" * 70 + "\n")
 

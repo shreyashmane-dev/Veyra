@@ -258,56 +258,60 @@ class Trainer:
                 )
                 break
 
-            self.optimizer.zero_grad(set_to_none=True)
-            step_loss = 0.0
+            try:
+                self.optimizer.zero_grad(set_to_none=True)
+                step_loss = 0.0
 
-            for _micro_step in range(self.config.gradient_accumulation_steps):
-                try:
-                    batch = next(train_iter)
-                except StopIteration:
-                    train_iter = iter(self.train_loader)
-                    batch = next(train_iter)
+                for _micro_step in range(self.config.gradient_accumulation_steps):
+                    try:
+                        batch = next(train_iter)
+                    except StopIteration:
+                        train_iter = iter(self.train_loader)
+                        batch = next(train_iter)
 
-                input_ids = batch["input_ids"].to(self.device)
-                labels = batch["labels"].to(self.device)
-                with self._autocast():
-                    output = self.model(input_ids, labels=labels)
-                    loss = output.loss
-                if loss is None:
-                    raise RuntimeError("Model did not return loss during training forward pass.")
-                if self.config.detect_nan and (torch.isnan(loss) or torch.isinf(loss)):
-                    raise FloatingPointError(
-                        f"CRITICAL: NaN/Inf detected at step {self.current_step}. Aborting to preserve state."
-                    )
-                scaled_loss = loss / self.config.gradient_accumulation_steps
+                    input_ids = batch["input_ids"].to(self.device)
+                    labels = batch["labels"].to(self.device)
+                    with self._autocast():
+                        output = self.model(input_ids, labels=labels)
+                        loss = output.loss
+                    if loss is None:
+                        raise RuntimeError("Model did not return loss during training forward pass.")
+                    if self.config.detect_nan and (torch.isnan(loss) or torch.isinf(loss)):
+                        raise FloatingPointError(
+                            f"CRITICAL: NaN/Inf detected at step {self.current_step}. Aborting to preserve state."
+                        )
+                    scaled_loss = loss / self.config.gradient_accumulation_steps
+                    if self.scaler is not None:
+                        self.scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
+                    step_loss += float(loss.item()) / self.config.gradient_accumulation_steps
+                    batch_tokens = self._effective_token_count(input_ids, labels)
+                    tokens_processed += batch_tokens
+                    run_tokens += batch_tokens
+
                 if self.scaler is not None:
-                    self.scaler.scale(scaled_loss).backward()
+                    self.scaler.unscale_(self.optimizer)
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.clip_grad_norm).item()
+                )
+                if self.config.max_grad_norm_warn > 0 and grad_norm > self.config.max_grad_norm_warn:
+                    print(f"[WARN] Large grad norm at step {self.current_step}: {grad_norm:.2f}")
+
+                lr = self.get_lr(self.current_step)
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = lr
+                if self.scaler is not None:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
                 else:
-                    scaled_loss.backward()
-                step_loss += float(loss.item()) / self.config.gradient_accumulation_steps
-                batch_tokens = self._effective_token_count(input_ids, labels)
-                tokens_processed += batch_tokens
-                run_tokens += batch_tokens
-
-            if self.scaler is not None:
-                self.scaler.unscale_(self.optimizer)
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.clip_grad_norm).item()
-            )
-            if self.config.max_grad_norm_warn > 0 and grad_norm > self.config.max_grad_norm_warn:
-                print(f"[WARN] Large grad norm at step {self.current_step}: {grad_norm:.2f}")
-
-            lr = self.get_lr(self.current_step)
-            for param_group in self.optimizer.param_groups:
-                param_group["lr"] = lr
-            if self.scaler is not None:
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-            else:
-                self.optimizer.step()
-            self.current_step += 1
-            accum_loss += step_loss
-            logged_steps += 1
+                    self.optimizer.step()
+                self.current_step += 1
+                accum_loss += step_loss
+                logged_steps += 1
+            except KeyboardInterrupt:
+                print("\n[INTERRUPTED] Saving latest checkpoint and exporting model before exit...")
+                break
 
             if self.current_step % max(1, self.config.log_interval) == 0:
                 elapsed = max(1e-5, time.time() - step_start_time)

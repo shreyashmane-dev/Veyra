@@ -148,6 +148,36 @@ class TestInstructionTuning(unittest.TestCase):
         res = trainer.train()
         self.assertEqual(res["final_step"], 1)
 
+    def test_sft_session_timeout_guard_saves_checkpoint(self) -> None:
+        cfg = ModelConfig(
+            model_name="test-sft-guard",
+            vocab_size=350,
+            context_length=128,
+            hidden_size=64,
+            num_layers=1,
+            num_heads=4,
+            num_kv_heads=4,
+            ffn_size=172,
+            tie_embeddings=True,
+        )
+        model = VeyraLM(cfg)
+        ds = InstructionDataset([{"prompt": "Hi", "response": "Hello!"}], self.tokenizer, max_length=128)
+        trainer = SFTTrainer(
+            model=model,
+            train_dataset=ds,
+            output_dir=self.temp_dir / "sft_guard",
+            max_steps=50,
+            batch_size=1,
+            gradient_accumulation_steps=1,
+            device="cpu",
+            precision="float32",
+            max_time_seconds=1e-9,
+        )
+        res = trainer.train()
+        self.assertEqual(res["final_step"], 0)
+        self.assertTrue(Path(res["checkpoint"]).exists())
+        self.assertTrue(Path(res["inference_model"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

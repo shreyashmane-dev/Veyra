@@ -42,6 +42,7 @@ class SFTTrainer:
         precision: str = "float32",
         resume_from: str | Path | None = None,
         seed: int = 42,
+        max_time_seconds: float | None = None,
     ) -> None:
         if len(train_dataset) == 0:
             raise ValueError("SFT train dataset is empty after prompt-mask validation/filtering")
@@ -61,6 +62,7 @@ class SFTTrainer:
         self.eval_interval = eval_interval
         self.save_interval = save_interval
         self.log_interval = log_interval
+        self.max_time_seconds = max_time_seconds
         self.precision = precision.lower()
         if self.precision not in {"float32", "float16", "bfloat16"}:
             raise ValueError(f"Unsupported precision: {precision}")
@@ -217,50 +219,61 @@ class SFTTrainer:
         step_start_time = time.time()
 
         while self.current_step < self.max_steps:
-            self.optimizer.zero_grad(set_to_none=True)
-            step_loss = 0.0
-            usable_microsteps = 0
+            if self.max_time_seconds and (time.time() - start_time) >= self.max_time_seconds:
+                print(
+                    f"\n[SFT SESSION GUARD] Elapsed time reached {self.max_time_seconds:.0f}s. "
+                    "Saving checkpoint and exiting gracefully."
+                )
+                break
 
-            for _ in range(self.gradient_accumulation_steps):
-                try:
-                    batch = next(train_iter)
-                except StopIteration:
-                    train_iter = iter(self.train_loader)
-                    batch = next(train_iter)
-                input_ids = batch["input_ids"].to(self.device)
-                labels = batch["labels"].to(self.device)
-                with self._autocast():
-                    output = self.model(input_ids, labels=labels)
-                    loss = output.loss
-                if loss is None:
+            try:
+                self.optimizer.zero_grad(set_to_none=True)
+                step_loss = 0.0
+                usable_microsteps = 0
+
+                for _ in range(self.gradient_accumulation_steps):
+                    try:
+                        batch = next(train_iter)
+                    except StopIteration:
+                        train_iter = iter(self.train_loader)
+                        batch = next(train_iter)
+                    input_ids = batch["input_ids"].to(self.device)
+                    labels = batch["labels"].to(self.device)
+                    with self._autocast():
+                        output = self.model(input_ids, labels=labels)
+                        loss = output.loss
+                    if loss is None:
+                        continue
+                    if torch.isnan(loss) or torch.isinf(loss):
+                        raise FloatingPointError(f"NaN/Inf SFT loss at step {self.current_step}")
+                    scaled = loss / self.gradient_accumulation_steps
+                    if self.scaler is not None:
+                        self.scaler.scale(scaled).backward()
+                    else:
+                        scaled.backward()
+                    step_loss += float(loss.item()) / self.gradient_accumulation_steps
+                    usable_microsteps += 1
+
+                if usable_microsteps == 0:
                     continue
-                if torch.isnan(loss) or torch.isinf(loss):
-                    raise FloatingPointError(f"NaN/Inf SFT loss at step {self.current_step}")
-                scaled = loss / self.gradient_accumulation_steps
+
                 if self.scaler is not None:
-                    self.scaler.scale(scaled).backward()
+                    self.scaler.unscale_(self.optimizer)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0).item())
+                lr = self.get_lr(self.current_step)
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = lr
+                if self.scaler is not None:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
                 else:
-                    scaled.backward()
-                step_loss += float(loss.item()) / self.gradient_accumulation_steps
-                usable_microsteps += 1
-
-            if usable_microsteps == 0:
-                continue
-
-            if self.scaler is not None:
-                self.scaler.unscale_(self.optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0).item())
-            lr = self.get_lr(self.current_step)
-            for param_group in self.optimizer.param_groups:
-                param_group["lr"] = lr
-            if self.scaler is not None:
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-            else:
-                self.optimizer.step()
-            self.current_step += 1
-            accum_loss += step_loss
-            logged_steps += 1
+                    self.optimizer.step()
+                self.current_step += 1
+                accum_loss += step_loss
+                logged_steps += 1
+            except KeyboardInterrupt:
+                print("\n[SFT INTERRUPTED] Saving latest checkpoint and exporting model before exit...")
+                break
 
             if self.current_step % max(1, self.log_interval) == 0:
                 avg_loss = accum_loss / max(1, logged_steps)

@@ -12,11 +12,13 @@ VEYRA-Instruct SFT pipeline.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import time
 import zipfile
 import torch
 
@@ -37,6 +39,7 @@ from veyra.training.trainer import Trainer
 
 
 def main() -> None:
+    pipeline_start_time = time.time()
     parser = argparse.ArgumentParser(description="VEYRA-LM Kaggle/GPU training pipeline")
     parser.add_argument("--model", choices=["tiny", "125m", "350m"], default="125m", help="Target model architecture")
     parser.add_argument("--steps", type=int, default=None, help="Override maximum training steps")
@@ -58,7 +61,7 @@ def main() -> None:
         default="full",
         help="What to include in *_resume_checkpoint.zip: 'full' (latest+best), 'latest_only' (smaller for Kaggle 20 GB disk), or 'none'",
     )
-    parser.add_argument("--max-hours", type=float, default=11.2, help="Max runtime in hours before graceful checkpoint & exit (default: 11.2 for 12h Kaggle limit)")
+    parser.add_argument("--max-hours", type=float, default=10.5, help="Max total wall-clock runtime in hours (including setup/streaming) before graceful checkpoint, zip, and exit (default: 10.5 for 12h Kaggle limit)")
     parser.add_argument("--run-sft", action="store_true", help="Automatically run SFT instruction tuning immediately after pretraining")
     parser.add_argument("--sft-steps", type=int, default=1500, help="Number of SFT steps if --run-sft is enabled (default: 1500)")
     parser.add_argument("--hf-repo", type=str, default=None, help="Optional Hugging Face repo ID (e.g. username/veyra-125m) to push model")
@@ -238,11 +241,18 @@ def main() -> None:
     train_cfg.max_to_keep = max(1, int(args.max_to_keep))
     train_cfg.device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.max_hours:
+        elapsed_setup = time.time() - pipeline_start_time
+        total_budget_sec = int(args.max_hours * 3600)
+        remaining_budget_sec = total_budget_sec - int(elapsed_setup)
+        if remaining_budget_sec < 60:
+            raise SystemExit(
+                f"Setup/streaming used {elapsed_setup / 60:.1f} min, leaving < 1 min of --max-hours {args.max_hours}. "
+                "Increase --max-hours or reduce --num-docs."
+            )
         if args.run_sft:
-            pretrain_hours = args.max_hours * 0.65
-            train_cfg.max_time_seconds = int(pretrain_hours * 3600)
+            train_cfg.max_time_seconds = max(60, int(remaining_budget_sec * 0.65))
         else:
-            train_cfg.max_time_seconds = int(args.max_hours * 3600)
+            train_cfg.max_time_seconds = remaining_budget_sec
     else:
         train_cfg.max_time_seconds = None
 
@@ -256,10 +266,20 @@ def main() -> None:
     model = VeyraLM(model_cfg)
     print(f"  Model Parameters: {model.get_num_params():,}")
     if train_cfg.max_time_seconds:
+        deadline_utc = (datetime.now(timezone.utc) + timedelta(seconds=train_cfg.max_time_seconds)).strftime("%Y-%m-%d %H:%M UTC")
+        elapsed_min = (time.time() - pipeline_start_time) / 60
         if args.run_sft:
-            print(f"  Session Timeout Guard: Pretraining {args.max_hours * 0.65:.2f}h | SFT {args.max_hours * 0.30:.2f}h (Guaranteed finish within {args.max_hours:.2f}h)")
+            print(
+                f"  Session Timeout Guard: Setup took {elapsed_min:.1f}m | "
+                f"Pretrain {train_cfg.max_time_seconds / 3600:.2f}h (until {deadline_utc}) | "
+                f"Remaining reserved for SFT + zip inside {args.max_hours:.2f}h"
+            )
         else:
-            print(f"  Session Timeout Guard: {args.max_hours:.2f} hours (auto-checkpoint and exit before Kaggle cutoff)")
+            print(
+                f"  Session Timeout Guard: Setup took {elapsed_min:.1f}m | "
+                f"Training stops cleanly in {train_cfg.max_time_seconds / 3600:.2f}h ({deadline_utc}) "
+                "to checkpoint, zip, and exit before Kaggle's 12h cutoff"
+            )
 
     train_shards = list((shards_dir / "train").glob("*.pt"))
     val_shards = list((shards_dir / "val").glob("*.pt"))
@@ -423,14 +443,16 @@ print(f"Generated: {output}")
         except Exception as e:
             print(f"  [WARN] Hugging Face push failed: {e}")
 
+    total_elapsed_h = (time.time() - pipeline_start_time) / 3600
     print("\n" + "=" * 70)
-    print("  BASE PRETRAINING ARTIFACTS SAFELY SAVED!")
+    print("  >>> SAFE EXIT: DOWNLOAD THESE ZIP FILES NOW <<<")
+    print(f"  Completed at (UTC)   : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} (elapsed {total_elapsed_h:.2f}h)")
     print(f"  1. Lightweight Model : {model_zip_path.name} ({model_zip_size_mb:.2f} MB)")
     if args.resume_zip_mode == "none":
         print(f"  2. Resume Checkpoints: saved raw under {output_dir} (resume zip skipped)")
     else:
         print(f"  2. Resume Archive    : {resume_zip_path.name} ({resume_zip_size_mb:.2f} MB, mode={args.resume_zip_mode})")
-    print("  Files are available in Kaggle Working Directory / Output tab.")
+    print("  Kaggle Output tab stores these files; download them before closing the session.")
     print("=" * 70 + "\n")
 
     # 9. Optional: Automated SFT Instruction Tuning (All-Mix)
@@ -446,8 +468,7 @@ print(f"Generated: {output}")
             if is_kaggle
             else Path("checkpoints") / f"veyra_instruct_{args.model}"
         )
-        orig_argv = sys.argv
-        sys.argv = [
+        sft_cmd = [
             "run_sft_pipeline.py",
             "--base-checkpoint", str(base_ckpt_to_use),
             "--tokenizer", str(tok_dir),
@@ -456,6 +477,11 @@ print(f"Generated: {output}")
             "--batch-size", str(args.batch_size or 8),
             "--output-dir", str(sft_output_dir),
         ]
+        if args.max_hours:
+            remaining_h = max(0.05, args.max_hours - ((time.time() - pipeline_start_time) / 3600))
+            sft_cmd.extend(["--max-hours", f"{remaining_h:.3f}"])
+        orig_argv = sys.argv
+        sys.argv = sft_cmd
         try:
             run_sft_main()
         finally:

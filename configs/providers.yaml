@@ -1,0 +1,77 @@
+# VEYRA model provider configuration.
+# Never put API keys in this file. Remote providers read keys from the
+# environment variable named by `api_key_env`.
+default_model: auto
+
+models:
+  - id: starter
+    name: VEYRA starter (offline fallback)
+    provider: starter
+    kind: starter
+    description: Deterministic memory-search fallback used when no trained or remote model is available.
+
+  - id: veyra-lm-tiny
+    name: VEYRA-LM tiny checkpoint
+    provider: veyra_local
+    kind: base
+    checkpoint: checkpoints/veyra_tiny/best.pt
+    tokenizer: data/tokenizer
+    description: Small custom Transformer checkpoint for local development.
+
+  - id: veyra-instruct
+    name: VEYRA-Instruct 125M checkpoint
+    provider: veyra_local
+    kind: chat
+    checkpoint: checkpoints/veyra_instruct_125m/model.pt
+    tokenizer: checkpoints/veyra_instruct_125m/tokenizer
+    description: Custom VEYRA-LM checkpoint fine-tuned with the in-repo SFT trainer.
+
+  - id: veyra-lm
+    name: VEYRA-LM 125M checkpoint
+    provider: veyra_local
+    kind: base
+    checkpoint: checkpoints/veyra_125m/model.pt
+    tokenizer: checkpoints/veyra_125m/tokenizer
+    description: Custom pretrained VEYRA-LM checkpoint.
+
+  - id: qwen2.5-0.5b-instruct
+    name: Qwen2.5 0.5B Instruct (local Transformers)
+    provider: huggingface
+    kind: chat
+    model: Qwen/Qwen2.5-0.5B-Instruct
+    description: Suggested small instruction-tuned base model for LoRA/QLoRA on a single GPU.
+
+  - id: qwen2.5-1.5b-instruct
+    name: Qwen2.5 1.5B Instruct (local Transformers)
+    provider: huggingface
+    kind: chat
+    model: Qwen/Qwen2.5-1.5B-Instruct
+    description: Larger suggested base; requires more VRAM for QLoRA.
+
+  - id: qwen2.5-0.5b-veyra-adapter
+    name: Qwen2.5 0.5B Instruct + VEYRA-Adapter
+    provider: huggingface
+    kind: chat
+    model: Qwen/Qwen2.5-0.5B-Instruct
+    adapter_path: adapters/veyra-adapter-0.5b
+    description: Local base model with a VEYRA-Adapter produced by `veyra train qlora`.
+
+  - id: remote-openai
+    name: OpenAI-compatible remote model
+    provider: openai_compatible
+    kind: chat
+    model: ${VEYRA_REMOTE_MODEL:-gpt-4o-mini}
+    base_url: ${VEYRA_API_BASE_URL:-https://api.openai.com/v1}
+    api_key_env: VEYRA_API_KEY
+    requires_api_key: true
+    description: Optional remote provider; requires VEYRA_API_KEY in the environment.
+
+  - id: remote-ollama
+    name: Local Ollama OpenAI-compatible endpoint
+    provider: openai_compatible
+    kind: chat
+    model: ${VEYRA_OLLAMA_MODEL:-qwen2.5:0.5b}
+    base_url: http://127.0.0.1:11434/v1
+    api_key_env: VEYRA_OLLAMA_API_KEY
+    requires_api_key: false
+    description: Optional local Ollama server using its OpenAI-compatible endpoint.

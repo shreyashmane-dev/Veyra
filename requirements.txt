@@ -1,5 +1,10 @@
-# Core deep learning and system dependencies for VEYRA-LM
+-e .
 torch>=2.0.0
 pyyaml>=6.0
 psutil>=5.9.0
-datasets>=2.14.0
+# Optional extras are declared in pyproject.toml:
+#   data       -> datasets
+#   finetune   -> transformers, peft, accelerate, trl, bitsandbytes
+#   documents  -> pypdf, python-docx
+#   vectors    -> faiss-cpu
+#   dev        -> pytest

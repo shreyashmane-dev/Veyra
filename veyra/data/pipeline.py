@@ -22,7 +22,6 @@ class ShardedTokenDataset(Dataset):
         for p in shard_paths:
             data = torch.load(p, weights_only=True)
             if isinstance(data, torch.Tensor):
-                # Shape: [num_sequences, seq_length]
                 for seq in data:
                     self.samples.append(seq)
 
@@ -30,7 +29,6 @@ class ShardedTokenDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        # Target is input shifted by 1 for autoregressive next-token prediction
         seq = self.samples[idx]
         input_ids = seq[:-1]
         labels = seq[1:]
@@ -40,50 +38,57 @@ class ShardedTokenDataset(Dataset):
 class DatasetPipeline:
     """End-to-end dataset preprocessing, tokenization, sharding, and mixing pipeline."""
 
-    def __init__(self, tokenizer: VeyraTokenizer) -> None:
+    def __init__(self, tokenizer: VeyraTokenizer, seed: int = 42) -> None:
         self.tokenizer = tokenizer
-        self.cleaner = TextCleaner()
+        self.seed = seed
 
     def load_raw_source(self, source_cfg: DatasetSourceConfig) -> list[str]:
-        """Loads raw text from file path or identifier."""
+        """Loads raw text from a local file path."""
         p = Path(source_cfg.path_or_identifier)
         if not p.exists():
             raise FileNotFoundError(f"Dataset source file not found: {p}")
 
         docs: list[str] = []
         fmt = source_cfg.file_format.lower()
-
         if fmt == "txt":
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
-                # Split by double newline or delimiter if multi-doc, otherwise each paragraph is a doc
-                raw_docs = [d.strip() for d in content.split("\n\n") if d.strip()]
-                docs.extend(raw_docs if raw_docs else [content])
-
-        elif fmt == "jsonl":
+            raw_docs = [d.strip() for d in content.replace("\r\n", "\n").split("\n\n") if d.strip()]
+            docs.extend(raw_docs if raw_docs else ([content] if content.strip() else []))
+        elif fmt in {"jsonl", "ndjson"}:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
+                for line_no, line in enumerate(f, start=1):
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         record = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"Invalid JSONL in {p} line {line_no}: {exc}") from exc
+                    if isinstance(record, dict):
                         val = record.get(source_cfg.text_column, "")
                         if val:
                             docs.append(str(val))
-                    except json.JSONDecodeError:
-                        continue
-
-        elif fmt == "csv":
+        elif fmt == "json":
             with open(p, "r", encoding="utf-8", errors="replace") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
+                data = json.load(f)
+            if isinstance(data, dict):
+                data = data.get("data", [data])
+            if not isinstance(data, list):
+                raise ValueError("JSON dataset must contain a list of records")
+            for record in data:
+                if isinstance(record, dict) and record.get(source_cfg.text_column):
+                    docs.append(str(record[source_cfg.text_column]))
+                elif isinstance(record, str):
+                    docs.append(record)
+        elif fmt == "csv":
+            with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
+                for row in csv.DictReader(f):
                     val = row.get(source_cfg.text_column, "")
                     if val:
                         docs.append(str(val))
         else:
             raise ValueError(f"Unsupported file format: {fmt}")
-
         return docs
 
     def process_and_shard(
@@ -93,30 +98,55 @@ class DatasetPipeline:
         shard_size: int = 5000,
         include_private: bool = False,
     ) -> dict[str, Any]:
-        """Processes configured sources, applies cleaning, tokenizes, and saves shards."""
+        """Processes configured sources, applies per-source filtering, and saves shards."""
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         (out_path / "train").mkdir(exist_ok=True)
         (out_path / "val").mkdir(exist_ok=True)
         (out_path / "metadata").mkdir(exist_ok=True)
 
-        all_cleaned_docs: list[tuple[str, float]] = []  # (doc, weight)
+        all_cleaned_docs: list[tuple[str, str]] = []
         source_summaries: list[dict[str, Any]] = []
+        seen_global: set[str] = set()
+        dedup_cleaner = TextCleaner(min_chars=1, max_chars=10_000_000, filter_duplicates=True)
 
         for source in mix_config.sources:
             if "private" in source.path_or_identifier.lower() and not include_private:
                 continue
-
+            if source.sampling_weight <= 0:
+                source_summaries.append({
+                    "source_name": source.name,
+                    "license": source.license,
+                    "sampling_weight": source.sampling_weight,
+                    "skipped": "non-positive sampling_weight",
+                })
+                continue
             raw_docs = self.load_raw_source(source)
-            cleaned_docs, stats = self.cleaner.clean_corpus(raw_docs)
+            cleaner = TextCleaner(
+                min_chars=source.min_chars,
+                max_chars=source.max_chars,
+                filter_duplicates=source.filter_duplicates,
+            )
+            cleaned_docs, stats = cleaner.clean_corpus(raw_docs)
+            kept_for_source = 0
             for doc in cleaned_docs:
-                all_cleaned_docs.append((doc, source.sampling_weight))
+                if source.filter_duplicates:
+                    digest = dedup_cleaner.hash_text(doc)
+                    if digest in seen_global:
+                        continue
+                    seen_global.add(digest)
+                all_cleaned_docs.append((doc, source.name))
+                kept_for_source += 1
 
             source_summaries.append({
                 "source_name": source.name,
                 "license": source.license,
+                "path_or_identifier": source.path_or_identifier,
+                "sampling_weight": source.sampling_weight,
+                "min_chars": source.min_chars,
+                "max_chars": source.max_chars,
                 "total_raw": stats.total_docs,
-                "kept": stats.kept_docs,
+                "kept": kept_for_source,
                 "dropped_empty": stats.dropped_empty,
                 "dropped_length": stats.dropped_length,
                 "dropped_repetitive": stats.dropped_repetitive,
@@ -126,24 +156,18 @@ class DatasetPipeline:
         if not all_cleaned_docs:
             raise ValueError("No valid documents remained after preprocessing.")
 
-        # Shuffle deterministically
-        random.seed(42)
+        random.seed(self.seed)
         random.shuffle(all_cleaned_docs)
 
-        # Tokenize and pack sequences into fixed length
-        # Target sequence length + 1 (for input_ids and labels offset)
         chunk_len = mix_config.max_sequence_length + 1
         all_token_stream: list[int] = []
-
-        for doc, _ in all_cleaned_docs:
+        for doc, _source_name in all_cleaned_docs:
             tokens = self.tokenizer.encode(doc, add_bos=True, add_eos=True)
             all_token_stream.extend(tokens)
 
-        # Slice into chunks of size chunk_len
         total_tokens = len(all_token_stream)
         num_chunks = total_tokens // chunk_len
         if num_chunks == 0:
-            # Pad the remaining stream if shorter than single chunk
             pad_needed = chunk_len - total_tokens
             all_token_stream.extend([self.tokenizer.pad_token_id] * pad_needed)
             num_chunks = 1
@@ -152,43 +176,62 @@ class DatasetPipeline:
             all_token_stream[: num_chunks * chunk_len], dtype=torch.long
         ).view(num_chunks, chunk_len)
 
-        # Train / val split
-        val_count = max(1, int(num_chunks * mix_config.val_ratio))
-        train_count = num_chunks - val_count
+        # Deterministic document-level/packed split honoring all configured ratios.
+        ratios = {
+            "train": max(0.0, mix_config.train_ratio),
+            "val": max(0.0, mix_config.val_ratio),
+            "test": max(0.0, mix_config.test_ratio),
+        }
+        total_ratio = sum(ratios.values())
+        if total_ratio <= 0:
+            raise ValueError("train_ratio + val_ratio + test_ratio must be positive")
+        counts = {k: int(num_chunks * v / total_ratio) for k, v in ratios.items()}
+        active = [k for k, v in ratios.items() if v > 0]
+        for k in active:
+            if counts[k] == 0 and num_chunks >= len(active):
+                donor = max(active, key=lambda key: counts[key])
+                if counts[donor] > 1:
+                    counts[donor] -= 1
+                    counts[k] += 1
+        counts["train"] += num_chunks - sum(counts.values())
+        if counts["train"] == 0:
+            # Never produce an empty training split from a non-empty corpus.
+            donor = max(("val", "test"), key=lambda key: counts[key])
+            if counts[donor] > 0:
+                counts[donor] -= 1
+                counts["train"] = 1
 
-        train_chunks = packed_tensors[:train_count]
-        val_chunks = packed_tensors[train_count:]
+        train_chunks = packed_tensors[: counts["train"]]
+        val_chunks = packed_tensors[counts["train"] : counts["train"] + counts["val"]]
+        test_chunks = packed_tensors[counts["train"] + counts["val"] :]
+        split_chunks = {"train": train_chunks, "val": val_chunks, "test": test_chunks}
 
-        # Save train shards
-        train_shards: list[str] = []
-        for i in range(0, train_count, shard_size):
-            shard_tensor = train_chunks[i : i + shard_size]
-            shard_file = out_path / "train" / f"shard_{i // shard_size:05d}.pt"
-            torch.save(shard_tensor, shard_file)
-            train_shards.append(str(shard_file))
+        shard_files: dict[str, list[str]] = {}
+        for split_name, tensor in split_chunks.items():
+            split_dir = out_path / split_name
+            split_dir.mkdir(exist_ok=True)
+            files: list[str] = []
+            for i in range(0, len(tensor), shard_size):
+                shard_file = split_dir / f"shard_{i // shard_size:05d}.pt"
+                torch.save(tensor[i : i + shard_size], shard_file)
+                files.append(str(shard_file))
+            shard_files[split_name] = files
 
-        # Save val shards
-        val_shards: list[str] = []
-        for i in range(0, val_count, shard_size):
-            shard_tensor = val_chunks[i : i + shard_size]
-            shard_file = out_path / "val" / f"shard_{i // shard_size:05d}.pt"
-            torch.save(shard_tensor, shard_file)
-            val_shards.append(str(shard_file))
-
-        # Metadata & statistics
         stats_meta = {
             "version": mix_config.version,
+            "seed": self.seed,
             "total_documents": len(all_cleaned_docs),
             "total_tokens": total_tokens,
             "sequence_length": mix_config.max_sequence_length,
-            "train_sequences": train_count,
-            "val_sequences": val_count,
-            "num_train_shards": len(train_shards),
-            "num_val_shards": len(val_shards),
+            "train_sequences": int(counts["train"]),
+            "val_sequences": int(counts["val"]),
+            "test_sequences": int(counts["test"]),
+            "num_train_shards": len(shard_files["train"]),
+            "num_val_shards": len(shard_files["val"]),
+            "num_test_shards": len(shard_files["test"]),
+            "test_evaluated": False,
             "sources": source_summaries,
         }
-
         with open(out_path / "metadata" / "stats.json", "w", encoding="utf-8") as f:
             json.dump(stats_meta, f, indent=2)
-
         return stats_meta

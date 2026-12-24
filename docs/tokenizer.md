@@ -1,33 +1,27 @@
-# VeyraTokenizer: Byte-Level BPE Tokenizer
+# VeyraTokenizer: Byte-Level BPE
 
-VEYRA utilizes its own Byte-Level Byte-Pair Encoding (BPE) tokenizer trained directly on the project corpus.
+VEYRA uses its own byte-level byte-pair-encoding tokenizer implemented in
+`veyra/tokenizer/bpe.py`.
 
-## Key Features
+## Features
 
-1. **Zero Out-of-Vocabulary (OOV) Guarantee**:
-   - The base vocabulary registers all 256 possible UTF-8 byte values `<0x00>` to `<0xFF>`.
-   - Any arbitrary binary sequence or unseen foreign Unicode script can be encoded and decoded without failure.
-2. **Special Semantic Tokens**:
-   - `<PAD>`: ID 0
-   - `<UNK>`: ID 1
-   - `<BOS>`: ID 2
-   - `<EOS>`: ID 3
-   - `<USER>`: ID 4
-   - `<ASSISTANT>`: ID 5
-   - `<SYSTEM>`: ID 6
-   - `<TOOL>`: ID 7
-   - `<THOUGHT>`: ID 8
-3. **CLI Utilities**:
-   ```bash
-   # Train tokenizer
-   python -m veyra.cli.main tokenizer train --corpus data/raw/bootstrap_corpus.txt --vocab-size 1024 --output data/tokenizer
+- **Byte-level coverage:** 256 raw UTF-8 byte tokens (`<0x00>`..`<0xFF>`) plus
+  special tokens, so arbitrary text can round-trip without unknown-byte crashes.
+- **Special tokens:** `<PAD>` (0), `<UNK>` (1), `<BOS>` (2), `<EOS>` (3),
+  `<USER>` (4), `<ASSISTANT>` (5), `<SYSTEM>` (6), `<TOOL>` (7), `<THOUGHT>` (8).
+- JSON serialization of vocabulary and merges, batch encoding helpers and
+  optional training progress reporting.
 
-   # Inspect tokenizer
-   python -m veyra.cli.main tokenizer inspect --path data/tokenizer
+## CLI
 
-   # Encode text
-   python -m veyra.cli.main tokenizer encode --path data/tokenizer --text "Hello VEYRA"
+```bash
+python -m veyra.cli.main tokenizer train --corpus data/raw/bootstrap_corpus.txt --vocab-size 1024 --output data/tokenizer
+python -m veyra.cli.main tokenizer inspect --path data/tokenizer
+python -m veyra.cli.main tokenizer stats --path data/tokenizer
+python -m veyra.cli.main tokenizer encode --path data/tokenizer --text "Hello VEYRA"
+python -m veyra.cli.main tokenizer decode --path data/tokenizer --ids "2, 81, 295, 3"
+```
 
-   # Decode token IDs
-   python -m veyra.cli.main tokenizer decode --path data/tokenizer --ids "2, 81, 295, 3"
-   ```
+Tokenizer files are local artifacts. Do not commit tokenizers trained on private
+or restricted data; `data/tokenizer/` in this repository is a small bootstrap
+artifact used by local smoke tests.

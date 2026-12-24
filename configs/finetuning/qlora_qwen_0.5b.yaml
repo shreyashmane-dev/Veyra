@@ -1,0 +1,45 @@
+# QLoRA configuration for VEYRA-Adapter on a 0.5B-class instruction model.
+# Intended for a Linux CUDA GPU environment (Kaggle/Colab or local NVIDIA GPU).
+# This config does not include or download credentials.
+adapter_name: veyra-adapter-0.5b
+base_model: Qwen/Qwen2.5-0.5B-Instruct
+output_dir: adapters/veyra-adapter-0.5b
+method: qlora
+
+dataset_path: data/processed/sft/train.jsonl
+eval_dataset_path: data/processed/sft/val.jsonl
+dataset_manifest: data/processed/sft/manifest.json
+
+max_seq_length: 1024
+rank: 16
+alpha: 32
+dropout: 0.05
+target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_compute_dtype: bfloat16
+bnb_4bit_use_double_quant: true
+
+max_steps: 60
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 0.0002
+warmup_steps: 5
+logging_steps: 1
+save_steps: 30
+eval_steps: 30
+max_grad_norm: 0.3
+optim: paged_adamw_8bit
+lr_scheduler_type: cosine
+seed: 42
+packing: false
+report_to: none
+gradient_checkpointing: true

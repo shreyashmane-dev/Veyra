@@ -1,8 +1,9 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 python3 -m venv "$ROOT/.venv"
 "$ROOT/.venv/bin/python" -m pip install --upgrade pip
+"$ROOT/.venv/bin/python" -m pip install -e "$ROOT"
 cat > "$ROOT/.venv/bin/veyra" <<WRAP
 #!/usr/bin/env bash
 exec "$ROOT/.venv/bin/python" -m veyra "\$@"

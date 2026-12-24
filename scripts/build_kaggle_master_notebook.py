@@ -1,243 +1,152 @@
+"""Generate the Kaggle master notebook for VEYRA-LM pretraining.
+
+The notebook is intentionally thin: it clones the repository, installs the
+package, and calls the same CLI / script entry points documented in the repo.
+"""
+
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
-cells = [
-    {
+
+def _md(text: str) -> dict:
+    return {
         "cell_type": "markdown",
         "metadata": {},
-        "source": [
-            "# 🧠 VEYRA-ADVANCED: Master GPU Training Studio (Kaggle T4 x2 / P100)\n",
-            "### Full Multi-Domain AI: Literature & Essays, Coding, Poetry, Physics & Mathematics\n",
-            "---\n",
-            "### ⏱️ HOW TO TRAIN ACROSS 12-HOUR SESSIONS (Zero Loss & Background Execution)\n",
-            "1. **Accelerator**: In the right panel under **Notebook options**, set **Accelerator** to **`GPU T4 x2`** or **`GPU P100`**.\n",
-            "2. **Internet**: Set **Internet** to **`On`**.\n",
-            "3. **Background Execution**: Click **`Save Version`** -> Choose **`Save & Run All (Commit)`**.\n",
-            "   - You can close your laptop or shut down your computer!\n",
-            "   - The **Session Timeout Guard** automatically tracks wall-clock time: at 11 hours 15 minutes, it cleanly saves checkpoints and exports all artifacts before Kaggle's 12-hour session expiration.\n",
-            "4. **Multi-Session Continuation (30h Weekly Quota)**:\n",
-            "   - To resume in your next session, attach your previous notebook version or dataset.\n",
-            "   - The pipeline auto-detects `latest.pt` and seamlessly continues training from step N!\n",
-            "---\n",
-            "### 🎯 CAPABILITY COVERAGE:\n",
-            "- 📖 **Literature, Philosophy & Essays**: *FineWeb-Edu* (educational web text) + *Cosmopedia* (synthetic textbooks) + *OpenHermes 2.5*.\n",
-            "- 💻 **Programming & Algorithms**: *The Stack* + *CodeAlpaca* (clean Python, algorithms, data structures).\n",
-            "- 🎭 **Poetry & Creative Writing**: *OpenHermes* lyrical composition, metric structure, imagery.\n",
-            "- ⚛️ **Physics & Science**: *SciQ* + *Cosmopedia* physics textbooks (Thermodynamics, Newton's Laws, Quantum mechanics).\n",
-            "- 🧮 **Mathematics**: *FineMath* + *GSM8K* step-by-step mathematical reasoning."
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 1: Accelerator & Hardware Diagnostic\n",
-            "import torch, os\n",
-            "print(f\"PyTorch Version : {torch.__version__}\")\n",
-            "if torch.cuda.is_available():\n",
-            "    device_name = torch.cuda.get_device_name(0)\n",
-            "    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)\n",
-            "    device_count = torch.cuda.device_count()\n",
-            "    print(f\"✅ GPU Detected  : {device_name} ({vram_gb:.2f} GB VRAM, {device_count} GPU available)\")\n",
-            "    print(f\"   CUDA Version  : {torch.version.cuda}\")\n",
-            "    print(f\"   BFloat16 Cap  : {torch.cuda.is_bf16_supported()}\")\n",
-            "else:\n",
-            "    print(\"⚠️ No GPU detected! Under Notebook options -> Accelerator -> Select 'GPU T4 x2' or 'GPU P100'.\")\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 2: Clean Environment Setup & Dependency Installation\n",
-            "import os, sys\n",
-            "from pathlib import Path\n",
-            "\n",
-            "%cd /kaggle/working\n",
-            "!rm -rf Veyra Zonareth\n",
-            "\n",
-            "# Clone latest repository from GitHub\n",
-            "!git clone https://github.com/shreyashmane-dev/Veyra.git\n",
-            "%cd /kaggle/working/Veyra\n",
-            "\n",
-            "# Install in editable mode + streaming dependencies\n",
-            "!pip install -e . -q\n",
-            "!pip install datasets tqdm pyyaml huggingface_hub safetensors -q\n",
-            "\n",
-            "# Run system diagnostic\n",
-            "!python -m veyra.cli system\n",
-            "print(\"\\n✅ VEYRA codebase & environment successfully verified!\")\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 3: Multi-Session Auto-Resume Discovery across 30-hour weekly quota\n",
-            "from pathlib import Path\n",
-            "\n",
-            "input_dir = Path(\"/kaggle/input\")\n",
-            "working_dir = Path(\"/kaggle/working\")\n",
-            "found_checkpoints = list(input_dir.rglob(\"*.pt\")) + list(working_dir.rglob(\"*latest.pt\")) + list(working_dir.rglob(\"*best.pt\"))\n",
-            "\n",
-            "resume_flag = \"\"\n",
-            "if found_checkpoints:\n",
-            "    print(\"Found previous session checkpoints for automatic resumption:\")\n",
-            "    for ck in found_checkpoints[:5]:\n",
-            "        print(f\"   - {ck} ({ck.stat().st_size / (1024*1024):.1f} MB)\")\n",
-            "    resume_flag = \"--resume auto\"\n",
-            "else:\n",
-            "    print(\"Starting fresh training run (no previous checkpoints detected).\")\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 4: Launch Master Autonomous Training Pipeline\n",
-            "# Features: 11.25h Session Guard + 8,192 BPE Vocab + Full Pretraining + SFT All-Mix\n",
-            "!python scripts/run_kaggle_pipeline.py \\\n",
-            "    --model 125m \\\n",
-            "    --vocab-size 8192 \\\n",
-            "    --steps 10000 \\\n",
-            "    --batch-size 8 \\\n",
-            "    --num-docs 25000 \\\n",
-            "    --save-interval 500 \\\n",
-            "    --max-to-keep 2 \\\n",
-            "    --max-hours 11.25 \\\n",
-            "    --run-sft \\\n",
-            "    --sft-steps 2000 \\\n",
-            "    $resume_flag\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 5: Master Capability Verification Benchmark\n",
-            "# Tests Literature, Python Coding, Poetry, Physics, and Mathematics\n",
-            "from pathlib import Path\n",
-            "try:\n",
-            "    from veyra.inference.engine import VeyraInferenceEngine\n",
-            "except ImportError:\n",
-            "    from zonareth.inference.engine import ZonarethInferenceEngine as VeyraInferenceEngine\n",
-            "\n",
-            "candidates = [\n",
-            "    Path(\"/kaggle/working/checkpoints/veyra_instruct_125m/release/model.pt\"),\n",
-            "    Path(\"/kaggle/working/veyra_instruct_125m/release/model.pt\"),\n",
-            "    Path(\"/kaggle/working/checkpoints/veyra_instruct_125m/latest.pt\"),\n",
-            "    Path(\"/kaggle/working/zonareth_125m/model.pt\"),\n",
-            "    Path(\"/kaggle/working/checkpoints/zonareth_instruct_125m/model.pt\"),\n",
-            "]\n",
-            "ckpt_path = next((p for p in candidates if p.exists()), None)\n",
-            "tok_candidates = [Path(\"/kaggle/working/checkpoints/veyra_instruct_125m/release/tokenizer\"), Path(\"data/tokenizer\")]\n",
-            "tok_path = next((p for p in tok_candidates if (p / \"vocab.json\").exists()), None)\n",
-            "\n",
-            "if ckpt_path and tok_path:\n",
-            "    print(f\"✅ Loading Model Checkpoint: {ckpt_path}\")\n",
-            "    print(f\"✅ Tokenizer Path          : {tok_path}\")\n",
-            "    engine = VeyraInferenceEngine.from_checkpoint(str(ckpt_path), str(tok_path), temperature=0.35, top_p=0.9)\n",
-            "    \n",
-            "    benchmark_prompts = [\n",
-            "        (\"📖 Literature & Essays\", \"Write a critical analysis of the themes of ambition and guilt in Shakespeare's Macbeth.\"),\n",
-            "        (\"💻 Python Programming\", \"Write a Python function to find all prime numbers up to n using the Sieve of Eratosthenes.\"),\n",
-            "        (\"🎭 Poetry & Imagery\", \"Compose a lyrical poem about quantum entanglement, stars, and the human search for meaning.\"),\n",
-            "        (\"⚛️ Physics Expertise\", \"Explain the Second Law of Thermodynamics and how it relates to cosmic entropy.\"),\n",
-            "        (\"🧮 Mathematics\", \"A ball is dropped from a height of 80 meters. Taking g = 9.8 m/s^2, calculate the time to hit the ground and its impact velocity step-by-step.\"),\n",
-            "    ]\n",
-            "    \n",
-            "    print(\"\\n\" + \"=\" * 75)\n",
-            "    print(\"       VEYRA-ADVANCED: CAPABILITY VERIFICATION SUITE\")\n",
-            "    print(\"=\" * 75)\n",
-            "    for category, prompt in benchmark_prompts:\n",
-            "        print(f\"\\n{category}:\")\n",
-            "        print(f\"Prompt   : {prompt}\")\n",
-            "        print(\"-\" * 50)\n",
-            "        response = engine.generate(prompt, context=[])\n",
-            "        print(f\"Response :\\n{response}\")\n",
-            "        print(\"-\" * 50)\n",
-            "else:\n",
-            "    print(\"⚠️ Checkpoint not found. Check step 4 output.\")\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 6: Download Model Package\n",
-            "import os\n",
-            "from pathlib import Path\n",
-            "from IPython.display import display, HTML\n",
-            "\n",
-            "working_dir = Path(\"/kaggle/working\")\n",
-            "all_zips = sorted(list(working_dir.glob(\"*.zip\")), key=lambda z: z.stat().st_size, reverse=True)\n",
-            "\n",
-            "if all_zips:\n",
-            "    print(\"=\" * 70)\n",
-            "    print(\"✅ GENERATED MODEL ARCHIVES READY FOR DOWNLOAD:\")\n",
-            "    print(\"=\" * 70)\n",
-            "    for z in all_zips:\n",
-            "        z_mb = z.stat().st_size / (1024 * 1024)\n",
-            "        tag = \"(⭐ RECOMMENDED: Instruct AI Assistant)\" if \"instruct\" in z.name else \"(Full Resumption Archive)\"\n",
-            "        print(f\"   📦 {z.name:<35} -> {z_mb:>7.2f} MB  {tag}\")\n",
-            "    \n",
-            "    primary_zip = next((z for z in all_zips if \"instruct\" in z.name), all_zips[0])\n",
-            "    size_mb = primary_zip.stat().st_size / (1024 * 1024)\n",
-            "    html_button = f\"\"\"\n",
-            "    <div style='margin-top: 20px; margin-bottom: 20px;'>\n",
-            "        <a href='/files/{primary_zip.name}' download='{primary_zip.name}'\n",
-            "           style='background: linear-gradient(135deg, #10b981 0%, #059669 100%); color: white; padding: 14px 28px; font-weight: bold; border-radius: 10px; text-decoration: none; display: inline-block; font-size: 17px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);'>\n",
-            "           ⬇️ Download {primary_zip.name} ({size_mb:.1f} MB)\n",
-            "        </a>\n",
-            "    </div>\n",
-            "    <p style='color: gray; font-size: 13px;'>\n",
-            "       You can also download anytime from the <b>Output</b> tab on the right sidebar of Kaggle.\n",
-            "    </p>\n",
-            "    \"\"\"\n",
-            "    display(HTML(html_button))\n",
-            "else:\n",
-            "    print(\"No .zip archives found yet. Please run Step 4 first!\")\n"
-        ]
-    },
-    {
-        "cell_type": "code",
-        "execution_count": None,
-        "metadata": {},
-        "outputs": [],
-        "source": [
-            "# Step 7: (Optional) Auto-Push to Hugging Face Hub across weekly quotas\n",
-            "HF_TOKEN = \"\"  # e.g., 'hf_xxxxxxxxxxxxxxxxxxxxxxxx'\n",
-            "HF_REPO = \"\"   # e.g., 'your-username/veyra-advanced-125m'\n",
-            "\n",
-            "if HF_TOKEN and HF_REPO:\n",
-            "    from huggingface_hub import HfApi\n",
-            "    release_candidates = list(Path(\"/kaggle/working\").glob(\"*release\"))\n",
-            "    target_folder = release_candidates[0] if release_candidates else Path(\"/kaggle/working/checkpoints/veyra_instruct_125m\")\n",
-            "    if target_folder.exists():\n",
-            "        print(f\"Uploading {target_folder} to https://huggingface.co/{HF_REPO}...\")\n",
-            "        api = HfApi(token=HF_TOKEN)\n",
-            "        api.create_repo(repo_id=HF_REPO, exist_ok=True, private=True)\n",
-            "        api.upload_folder(folder_path=str(target_folder), repo_id=HF_REPO)\n",
-            "        print(f\"✅ Successfully uploaded to: https://huggingface.co/{HF_REPO}\")\n",
-            "    else:\n",
-            "        print(\"Release folder not found. Run Step 4 first.\")\n",
-            "else:\n",
-            "    print(\"HF_TOKEN and HF_REPO not set. Skipping cloud push (Local .zip ready in Step 6).\")\n"
-        ]
+        "source": [line + "\n" for line in text.strip().splitlines()],
     }
+
+
+def _code(text: str) -> dict:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": [line + "\n" for line in text.strip().splitlines()],
+    }
+
+
+cells = [
+    _md(
+        """
+# VEYRA-LM Kaggle Training Notebook
+
+This notebook trains the **custom VEYRA-LM Transformer** (not a pretrained
+foundation model) and optionally runs the in-repo **VEYRA-Instruct** SFT stage.
+
+Setup:
+1. In Kaggle notebook options choose **Accelerator: GPU T4 x2 or P100**.
+2. Enable **Internet** so the repository and optional dataset streaming work.
+3. Run all cells. Checkpoints and zip archives are written under
+   `/kaggle/working/`.
+
+Notes:
+- Dataset streaming uses the Hugging Face `datasets` package and streams only
+  the requested number of documents.
+- Training loss/perplexity values come from your actual run; nothing is
+  pre-filled or promised here.
+- For LoRA/QLoRA on a pretrained Hugging Face model instead, use
+  `configs/finetuning/` and `veyra train qlora` on a CUDA machine.
+"""
+    ),
+    _code(
+        """
+import subprocess
+import sys
+import torch
+from pathlib import Path
+
+print("PyTorch:", torch.__version__)
+if torch.cuda.is_available():
+    props = torch.cuda.get_device_properties(0)
+    print("GPU:", props.name, f"({props.total_memory / (1024 ** 3):.1f} GB)")
+else:
+    print("WARNING: CUDA is not available. Enable a GPU accelerator in Kaggle settings.")
+"""
+    ),
+    _code(
+        """
+# Clone the repository and install it in editable mode inside Kaggle.
+!rm -rf /kaggle/working/Veyra
+!git clone https://github.com/shreyashmane-dev/Veyra.git /kaggle/working/Veyra
+%cd /kaggle/working/Veyra
+!pip install -e . -q
+!pip install datasets huggingface_hub -q
+!python -m veyra.cli.main system
+"""
+    ),
+    _code(
+        """
+# Launch pretraining. Adjust steps/docs to fit your session budget.
+MODEL = "125m"
+STEPS = "2500"
+BATCH_SIZE = "8"
+NUM_DOCS = "10000"
+SAVE_INTERVAL = "500"
+MAX_HOURS = "11.2"
+
+cmd = [
+    sys.executable,
+    "scripts/run_kaggle_pipeline.py",
+    "--model", MODEL,
+    "--steps", STEPS,
+    "--batch-size", BATCH_SIZE,
+    "--num-docs", NUM_DOCS,
+    "--save-interval", SAVE_INTERVAL,
+    "--max-to-keep", "2",
+    "--max-hours", MAX_HOURS,
+    "--recipe", "veyra_mix",
 ]
+print("Running:", " ".join(cmd))
+subprocess.run(cmd, check=True)
+"""
+    ),
+    _code(
+        """
+# Optional SFT stage on the trained checkpoint (run separately if desired).
+# The pretraining script above can also be run with --run-sft to chain this step.
+from pathlib import Path
+
+checkpoint = Path("/kaggle/working/veyra_125m/best.pt")
+if not checkpoint.exists():
+    checkpoint = Path("/kaggle/working/veyra_125m/latest.pt")
+
+if checkpoint.exists():
+    cmd = [
+        sys.executable,
+        "scripts/run_sft_pipeline.py",
+        "--base-checkpoint", str(checkpoint),
+        "--tokenizer", "/kaggle/working/Veyra/data/tokenizer",
+        "--dataset", "all_mix",
+        "--steps", "500",
+        "--output-dir", "/kaggle/working/checkpoints/veyra_instruct_125m",
+    ]
+    print("Running:", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+else:
+    print("No pretrained checkpoint found; skipping SFT.")
+"""
+    ),
+    _code(
+        """
+# Offline smoke benchmark (no GPU required). Validation loss remains null in the
+# manifest unless supplied from a real validation pass.
+!python -m veyra.cli.main evaluate --suite smoke --output /kaggle/working/eval_results
+"""
+    ),
+    _code(
+        """
+from pathlib import Path
+
+for z in sorted(Path("/kaggle/working").glob("*.zip")):
+    print(f"{z.name}  {z.stat().st_size / (1024 * 1024):.2f} MB")
+print("Download archives from the Kaggle Output tab.")
+"""
+    ),
+]
+
 
 nb = {
     "metadata": {
@@ -253,11 +162,9 @@ nb = {
 targets = [
     Path("kings.ipynb"),
     Path("scripts/kaggle_notebook.ipynb"),
-    Path("kaggle_sft_runner/kings.ipynb"),
 ]
 
 for p in targets:
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(nb, f, indent=2)
+    p.write_text(json.dumps(nb, indent=2), encoding="utf-8")
     print(f"Generated: {p} ({p.stat().st_size} bytes)")

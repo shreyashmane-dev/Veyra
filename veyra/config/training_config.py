@@ -24,6 +24,10 @@ class TrainingConfig:
     eval_interval: int = 100
     save_interval: int = 200
     log_interval: int = 10
+    eval_batches: int = 20
+    resume_from: str | None = None
+    metrics_file: str = "metrics.jsonl"
+    max_to_keep: int = 2
 
     # Optimization parameters
     learning_rate: float = 3e-4

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import datetime, timezone
+import json
 import math
 from pathlib import Path
+import platform
 import time
 from typing import Any, Iterator
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from ..checkpoints.manager import CheckpointManager
@@ -16,7 +19,7 @@ from ..model.model import VeyraLM
 
 
 class Trainer:
-    """Production training engine for VEYRA-LM with safeguards, mixed precision, and scheduling."""
+    """Training engine for VEYRA-LM with AMP, resume, metrics, and safeguards."""
 
     def __init__(
         self,
@@ -30,20 +33,23 @@ class Trainer:
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
 
-        # 1. Setup device
         if self.config.device == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(self.config.device)
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("Training config requests CUDA, but torch.cuda.is_available() is False")
+        self.precision = self.config.precision.lower()
+        if self.precision not in {"float32", "float16", "bfloat16"}:
+            raise ValueError(f"Unsupported precision: {self.config.precision}")
+        if self.precision == "float16" and self.device.type != "cuda":
+            raise ValueError("float16 mixed precision requires CUDA; use float32 or bfloat16 on CPU")
         self.model.to(self.device)
 
-        # 2. Checkpoint manager
         self.checkpoint_mgr = CheckpointManager(self.config.output_dir)
-
-        # 3. Setup optimizer with weight decay separation
         self.optimizer = self._create_optimizer()
+        self._build_amp()
 
-        # 4. Data loaders with small dataset protection
         if len(self.train_dataset) == 0:
             raise ValueError(
                 "Training dataset contains 0 sequences! "
@@ -54,9 +60,9 @@ class Trainer:
         if effective_batch_size < self.config.batch_size:
             print(
                 f"[WARN] Train dataset only has {len(self.train_dataset)} sequences. "
-                f"Automatically adjusting batch_size from {self.config.batch_size} to {effective_batch_size}."
+                f"Adjusting batch_size from {self.config.batch_size} to {effective_batch_size}."
             )
-
+        self.effective_batch_size = effective_batch_size
         self.train_loader = DataLoader(
             self.train_dataset,
             batch_size=effective_batch_size,
@@ -64,93 +70,163 @@ class Trainer:
             drop_last=False if len(self.train_dataset) < self.config.batch_size else True,
         )
 
-        # 5. Tracking state
         self.current_step = 0
         self.best_val_loss = float("inf")
+        torch.manual_seed(self.config.seed)
+        self._metrics_path = self.checkpoint_mgr.checkpoint_dir / self.config.metrics_file
+        self._write_manifest()
+
+    # ------------------------------------------------------------- AMP / setup
+    def _build_amp(self) -> None:
+        self.scaler: Any = None
+        self.amp_dtype: torch.dtype | None = None
+        if self.precision == "float16":
+            self.amp_dtype = torch.float16
+            self.scaler = torch.amp.GradScaler("cuda", enabled=True)
+        elif self.precision == "bfloat16":
+            self.amp_dtype = torch.bfloat16
+        else:
+            self.amp_dtype = None
+
+    def _autocast(self):
+        if self.amp_dtype is None:
+            return nullcontext()
+        return torch.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+
+    def _log_metrics(self, record: dict[str, Any]) -> None:
+        entry = {"timestamp": datetime.now(timezone.utc).isoformat(), **record}
+        with open(self._metrics_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _write_manifest(self) -> None:
+        manifest = {
+            "run_name": self.config.run_name,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "model_config": self.model.config.to_dict(),
+            "training_config": self.config.to_dict(),
+            "resolved_device": str(self.device),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "cuda_available": torch.cuda.is_available(),
+            "validation_loss": None,
+        }
+        path = self.checkpoint_mgr.checkpoint_dir / "manifest.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
 
     def resume_from_checkpoint(self, checkpoint_path: str | Path) -> None:
-        """Restores model weights, optimizer state, and step counter from checkpoint."""
+        """Restores model, optimizer, step, scheduler position (step), RNG, and best validation loss."""
         p = Path(checkpoint_path)
         if not p.exists():
-            print(f"[WARN] Checkpoint not found at '{p}'. Starting fresh.")
-            return
-
-        payload = torch.load(p, map_location=self.device, weights_only=False)
+            raise FileNotFoundError(f"Checkpoint not found for resume: {p}")
+        payload = CheckpointManager._load_payload(p, map_location=self.device)
         self.model.load_state_dict(payload["model_state_dict"])
-        if "optimizer_state_dict" in payload and payload["optimizer_state_dict"] is not None:
+        if payload.get("optimizer_state_dict") is not None:
+            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        self.current_step = int(payload.get("step", 0))
+        self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        if "rng_state" in payload:
+            rng_state = payload["rng_state"]
+            if not isinstance(rng_state, torch.ByteTensor):
+                rng_state = torch.as_tensor(rng_state, dtype=torch.uint8)
+            torch.set_rng_state(rng_state.cpu())
+        if "cuda_rng_state" in payload and torch.cuda.is_available():
             try:
-                self.optimizer.load_state_dict(payload["optimizer_state_dict"])
-            except Exception as e:
-                print(f"[WARN] Could not restore optimizer state ({e}). Optimizer reinitialized.")
-        self.current_step = payload.get("step", 0)
-        self.best_val_loss = payload.get("loss", float("inf"))
-        print(f"--> Successfully resumed training from step {self.current_step} (loss: {self.best_val_loss:.4f})")
+                torch.cuda.set_rng_state_all([s.cpu() for s in payload["cuda_rng_state"]])
+            except Exception:
+                pass
+        self._log_metrics({
+            "event": "resumed",
+            "checkpoint": str(p),
+            "step": self.current_step,
+            "best_val_loss": self.best_val_loss if math.isfinite(self.best_val_loss) else None,
+        })
+        print(f"--> Resumed training from step {self.current_step} ({p})")
 
     def _create_optimizer(self) -> torch.optim.AdamW:
-        """Separates 2D parameters (weights) for weight decay from 1D parameters (norms, biases)."""
         decay_params = []
         nodecay_params = []
-        for name, param in self.model.named_parameters():
+        for _name, param in self.model.named_parameters():
             if not param.requires_grad:
                 continue
             if param.dim() >= 2:
                 decay_params.append(param)
             else:
                 nodecay_params.append(param)
-
-        optim_groups = [
+        groups = [
             {"params": decay_params, "weight_decay": self.config.weight_decay},
             {"params": nodecay_params, "weight_decay": 0.0},
         ]
         return torch.optim.AdamW(
-            optim_groups,
+            groups,
             lr=self.config.learning_rate,
             betas=(self.config.adam_beta1, self.config.adam_beta2),
             eps=self.config.adam_eps,
         )
 
     def get_lr(self, step: int) -> float:
-        """Calculates learning rate via linear warmup and cosine decay."""
         if step < self.config.warmup_steps:
             return self.config.learning_rate * (step + 1) / max(1, self.config.warmup_steps)
-        if step > self.config.max_steps:
+        if step >= self.config.max_steps:
             return self.config.min_learning_rate
         decay_ratio = (step - self.config.warmup_steps) / max(1, self.config.max_steps - self.config.warmup_steps)
         coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
         return self.config.min_learning_rate + coeff * (self.config.learning_rate - self.config.min_learning_rate)
 
+    def _effective_token_count(self, input_ids: torch.Tensor, labels: torch.Tensor | None) -> int:
+        if labels is None:
+            return int(input_ids.numel())
+        valid = int((labels != -100).sum().item())
+        return valid if valid > 0 else int(input_ids.numel())
+
     @torch.no_grad()
-    def evaluate(self, max_batches: int = 20) -> dict[str, float]:
-        """Evaluates model on validation dataset."""
+    def evaluate(self, max_batches: int | None = None) -> dict[str, float]:
         if self.val_dataset is None or len(self.val_dataset) == 0:
             return {}
-
+        was_training = self.model.training
         self.model.eval()
         val_loader = DataLoader(
             self.val_dataset,
-            batch_size=self.config.batch_size,
+            batch_size=self.effective_batch_size,
             shuffle=False,
         )
-
         total_loss = 0.0
+        total_tokens = 0
         batches = 0
+        limit = max_batches or self.config.eval_batches
         for batch in val_loader:
             input_ids = batch["input_ids"].to(self.device)
             labels = batch["labels"].to(self.device)
-            output = self.model(input_ids, labels=labels)
-            if output.loss is not None:
-                total_loss += output.loss.item()
-                batches += 1
-            if batches >= max_batches:
+            with self._autocast():
+                output = self.model(input_ids, labels=labels)
+            if output.loss is None:
+                continue
+            tokens = self._effective_token_count(input_ids, labels)
+            total_loss += float(output.loss.item()) * tokens
+            total_tokens += tokens
+            batches += 1
+            if batches >= limit:
                 break
-
-        self.model.train()
-        avg_loss = total_loss / max(1, batches)
-        ppl = math.exp(min(avg_loss, 50.0))
-        return {"val_loss": avg_loss, "val_perplexity": ppl}
+        self.model.train(was_training)
+        if total_tokens == 0:
+            return {}
+        avg_loss = total_loss / total_tokens
+        return {
+            "val_loss": avg_loss,
+            "val_perplexity": math.exp(min(avg_loss, 50.0)),
+            "val_tokens": total_tokens,
+            "val_batches": batches,
+        }
 
     def train(self) -> dict[str, Any]:
-        """Executes full training loop."""
+        if self.config.resume_from:
+            self.resume_from_checkpoint(self.config.resume_from)
+        if self.current_step >= self.config.max_steps:
+            raise ValueError(
+                f"Resume step {self.current_step} is already >= max_steps {self.config.max_steps}"
+            )
+
         self.model.train()
         print("\n" + "=" * 70)
         print(f"  VEYRA-LM TRAINING INITIALIZED: {self.config.run_name}")
@@ -159,7 +235,7 @@ class Trainer:
         print(f"  Parameters         : {self.model.get_num_params():,}")
         print(f"  Compute Device     : {self.device}")
         print(f"  Precision          : {self.config.precision}")
-        print(f"  Batch Size         : {self.config.batch_size}")
+        print(f"  Batch Size         : {self.effective_batch_size}")
         print(f"  Grad Accumulation  : {self.config.gradient_accumulation_steps}")
         print(f"  Max Steps          : {self.config.max_steps}")
         print(f"  Dataset Sequences  : {len(self.train_dataset):,}")
@@ -167,101 +243,105 @@ class Trainer:
 
         train_iter: Iterator[dict[str, torch.Tensor]] = iter(self.train_loader)
         accum_loss = 0.0
+        logged_steps = 0
+        tokens_processed = 0
         start_time = time.time()
         step_start_time = time.time()
-        tokens_processed = 0
-
-        tokens_per_batch = self.config.batch_size * self.model.config.context_length
+        step_loss = 0.0
+        run_tokens = 0
 
         while self.current_step < self.config.max_steps:
             if self.config.max_time_seconds and (time.time() - start_time) >= self.config.max_time_seconds:
-                hours_run = (time.time() - start_time) / 3600
-                print(f"\n[SESSION GUARD] Elapsed training time reached {hours_run:.2f} hours (limit: {self.config.max_time_seconds / 3600:.2f}h).")
-                print("Gracefully saving final checkpoint and exporting model before session timeout...")
+                print(
+                    f"\n[SESSION GUARD] Elapsed time reached {self.config.max_time_seconds:.0f}s. "
+                    "Saving checkpoint and exiting gracefully."
+                )
                 break
 
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             step_loss = 0.0
 
-            # Gradient accumulation loop
-            for micro_step in range(self.config.gradient_accumulation_steps):
+            for _micro_step in range(self.config.gradient_accumulation_steps):
                 try:
                     batch = next(train_iter)
                 except StopIteration:
                     train_iter = iter(self.train_loader)
-                    try:
-                        batch = next(train_iter)
-                    except StopIteration:
-                        raise RuntimeError(
-                            f"DataLoader has 0 batches to yield! Total dataset sequences: {len(self.train_dataset)}, "
-                            f"configured batch_size: {self.config.batch_size}. Please provide more training data."
-                        )
+                    batch = next(train_iter)
 
                 input_ids = batch["input_ids"].to(self.device)
                 labels = batch["labels"].to(self.device)
-
-                output = self.model(input_ids, labels=labels)
-                loss = output.loss
-
+                with self._autocast():
+                    output = self.model(input_ids, labels=labels)
+                    loss = output.loss
                 if loss is None:
                     raise RuntimeError("Model did not return loss during training forward pass.")
-
-                # Safeguard: Check for NaN
                 if self.config.detect_nan and (torch.isnan(loss) or torch.isinf(loss)):
                     raise FloatingPointError(
                         f"CRITICAL: NaN/Inf detected at step {self.current_step}. Aborting to preserve state."
                     )
-
                 scaled_loss = loss / self.config.gradient_accumulation_steps
-                scaled_loss.backward()
-                step_loss += loss.item() / self.config.gradient_accumulation_steps
-                tokens_processed += input_ids.numel()
+                if self.scaler is not None:
+                    self.scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+                step_loss += float(loss.item()) / self.config.gradient_accumulation_steps
+                batch_tokens = self._effective_token_count(input_ids, labels)
+                tokens_processed += batch_tokens
+                run_tokens += batch_tokens
 
-            # Gradient clipping
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), self.config.clip_grad_norm
+            if self.scaler is not None:
+                self.scaler.unscale_(self.optimizer)
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.clip_grad_norm).item()
             )
             if self.config.max_grad_norm_warn > 0 and grad_norm > self.config.max_grad_norm_warn:
                 print(f"[WARN] Large grad norm at step {self.current_step}: {grad_norm:.2f}")
 
-            # Update learning rate
             lr = self.get_lr(self.current_step)
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = lr
-
-            self.optimizer.step()
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
             self.current_step += 1
             accum_loss += step_loss
+            logged_steps += 1
 
-            # Periodic Logging
-            if self.current_step % self.config.log_interval == 0:
-                elapsed = time.time() - step_start_time
-                tok_sec = tokens_processed / max(1e-5, elapsed)
-                avg_train_loss = accum_loss / self.config.log_interval
+            if self.current_step % max(1, self.config.log_interval) == 0:
+                elapsed = max(1e-5, time.time() - step_start_time)
+                tok_sec = tokens_processed / elapsed
+                avg_train_loss = accum_loss / max(1, logged_steps)
                 ppl = math.exp(min(avg_train_loss, 50.0))
                 remaining_steps = self.config.max_steps - self.current_step
-                eta_sec = remaining_steps * (elapsed / self.config.log_interval)
-
+                eta_sec = remaining_steps * (elapsed / max(1, logged_steps))
                 print(
                     f"Step {self.current_step:05d}/{self.config.max_steps:05d} | "
-                    f"Train Loss: {avg_train_loss:.4f} | "
-                    f"PPL: {ppl:.2f} | "
-                    f"LR: {lr:.2e} | "
-                    f"Tok/s: {tok_sec:,.0f} | "
-                    f"ETA: {int(eta_sec)}s"
+                    f"Train Loss: {avg_train_loss:.4f} | PPL: {ppl:.2f} | LR: {lr:.2e} | "
+                    f"Grad: {grad_norm:.2f} | Tok/s: {tok_sec:,.0f} | ETA: {int(eta_sec)}s"
                 )
-
+                self._log_metrics({
+                    "event": "train",
+                    "step": self.current_step,
+                    "train_loss": avg_train_loss,
+                    "train_perplexity": ppl,
+                    "lr": lr,
+                    "grad_norm": grad_norm,
+                    "tokens_per_sec": tok_sec,
+                })
                 accum_loss = 0.0
+                logged_steps = 0
                 tokens_processed = 0
                 step_start_time = time.time()
 
-            # Periodic Evaluation
-            if self.current_step % self.config.eval_interval == 0:
+            if self.config.eval_interval > 0 and self.current_step % self.config.eval_interval == 0:
                 eval_metrics = self.evaluate()
                 if eval_metrics:
                     val_loss = eval_metrics["val_loss"]
                     val_ppl = eval_metrics["val_perplexity"]
                     print(f"--> [EVAL] Step {self.current_step} | Val Loss: {val_loss:.4f} | Val PPL: {val_ppl:.2f}")
+                    self._log_metrics({"event": "eval", "step": self.current_step, **eval_metrics})
                     if val_loss < self.best_val_loss:
                         self.best_val_loss = val_loss
                         self.checkpoint_mgr.save_checkpoint(
@@ -272,10 +352,10 @@ class Trainer:
                             self.model.config,
                             self.config,
                             tag="best.pt",
+                            extra={"best_val_loss": self.best_val_loss, "val_loss": val_loss},
                         )
 
-            # Periodic Checkpoint Saving
-            if self.current_step % self.config.save_interval == 0:
+            if self.config.save_interval > 0 and self.current_step % self.config.save_interval == 0:
                 self.checkpoint_mgr.save_checkpoint(
                     self.model,
                     self.optimizer,
@@ -283,10 +363,10 @@ class Trainer:
                     step_loss,
                     self.model.config,
                     self.config,
-                    max_to_keep=2,
+                    max_to_keep=max(1, int(getattr(self.config, "max_to_keep", 2))),
+                    extra={"best_val_loss": self.best_val_loss, "train_loss": step_loss},
                 )
 
-        # Final full checkpoint save
         latest_path = self.checkpoint_mgr.save_checkpoint(
             self.model,
             self.optimizer,
@@ -295,27 +375,35 @@ class Trainer:
             self.model.config,
             self.config,
             tag="latest.pt",
+            extra={"best_val_loss": self.best_val_loss},
         )
-
-        # Clean lightweight inference model export (no optimizer state, ~250MB for 125M)
+        export_precision = self.config.precision if self.config.precision in {"float16", "bfloat16"} else "float32"
         inference_path = self.checkpoint_mgr.export_inference_model(
             self.model,
             self.model.config,
             self.checkpoint_mgr.checkpoint_dir / "model.pt",
-            precision=self.config.precision,
+            precision=export_precision,
         )
-
         total_time = time.time() - start_time
+        self._log_metrics({
+            "event": "complete",
+            "step": self.current_step,
+            "final_loss": step_loss,
+            "best_val_loss": self.best_val_loss if math.isfinite(self.best_val_loss) else None,
+            "elapsed_seconds": total_time,
+            "tokens_processed": run_tokens,
+        })
         print("\n" + "=" * 70)
         print(f"  TRAINING COMPLETED: {self.current_step} steps in {total_time:.1f}s")
         print(f"  Latest Checkpoint Saved : {latest_path}")
         print(f"  Clean Model Export Saved: {inference_path}")
         print("=" * 70 + "\n")
-
         return {
             "final_step": self.current_step,
             "final_loss": step_loss,
-            "best_val_loss": self.best_val_loss,
+            "best_val_loss": self.best_val_loss if math.isfinite(self.best_val_loss) else None,
             "latest_checkpoint": str(latest_path),
             "inference_model": str(inference_path),
+            "metrics_file": str(self._metrics_path),
+            "validation_loss": self.best_val_loss if math.isfinite(self.best_val_loss) else None,
         }

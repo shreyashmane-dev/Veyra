@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Automated Kaggle GPU Pipeline Runner for ZONARETH-LM.
+"""Automated Kaggle/GPU pipeline runner for VEYRA-LM pretraining.
 
-Usage inside Kaggle Notebook:
+Usage inside a Kaggle notebook (or a CUDA machine):
     !python scripts/run_kaggle_pipeline.py --model 125m --steps 2500
+
+This trains the project's own Transformer (VEYRA-LM), not a pretrained
+foundation model. The optional --run-sft stage chains into the in-repo
+VEYRA-Instruct SFT pipeline.
 """
 
 from __future__ import annotations
@@ -21,32 +25,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-try:
-    from zonareth.checkpoints.manager import CheckpointManager
-    from zonareth.config.dataset_config import DatasetMixConfig, DatasetSourceConfig
-    from zonareth.config.model_config import ModelConfig
-    from zonareth.config.training_config import TrainingConfig
-    from zonareth.data.cleaner import TextCleaner
-    from zonareth.data.kaggle import KaggleDatasetAdapter
-    from zonareth.data.pipeline import DatasetPipeline, ShardedTokenDataset
-    from zonareth.model.model import ZonarethLM
-    from zonareth.tokenizer.bpe import ZonarethTokenizer
-    from zonareth.training.trainer import Trainer
-except ImportError:
-    from veyra.checkpoints.manager import CheckpointManager
-    from veyra.config.dataset_config import DatasetMixConfig, DatasetSourceConfig
-    from veyra.config.model_config import ModelConfig
-    from veyra.config.training_config import TrainingConfig
-    from veyra.data.cleaner import TextCleaner
-    from veyra.data.kaggle import KaggleDatasetAdapter
-    from veyra.data.pipeline import DatasetPipeline, ShardedTokenDataset
-    from veyra.model.model import VeyraLM as ZonarethLM
-    from veyra.tokenizer.bpe import VeyraTokenizer as ZonarethTokenizer
-    from veyra.training.trainer import Trainer
+from veyra.checkpoints.manager import CheckpointManager
+from veyra.config.dataset_config import DatasetMixConfig, DatasetSourceConfig
+from veyra.config.model_config import ModelConfig
+from veyra.config.training_config import TrainingConfig
+from veyra.data.kaggle import KaggleDatasetAdapter
+from veyra.data.pipeline import DatasetPipeline, ShardedTokenDataset
+from veyra.model.model import VeyraLM
+from veyra.tokenizer.bpe import VeyraTokenizer
+from veyra.training.trainer import Trainer
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ZONARETH-LM Kaggle GPU Training Pipeline")
+    parser = argparse.ArgumentParser(description="VEYRA-LM Kaggle/GPU training pipeline")
     parser.add_argument("--model", choices=["tiny", "125m", "350m"], default="125m", help="Target model architecture")
     parser.add_argument("--steps", type=int, default=None, help="Override maximum training steps")
     parser.add_argument("--batch-size", type=int, default=None, help="Override micro-batch size")
@@ -55,21 +46,21 @@ def main() -> None:
     parser.add_argument("--vocab-size", type=int, default=8192, help="Vocabulary size for tokenizer (default: 8192)")
     parser.add_argument(
         "--recipe",
-        choices=["zonareth_mix", "veyra_mix", "fineweb_edu", "cosmopedia", "finemath", "the_stack", "auto"],
+        choices=["veyra_mix", "fineweb_edu", "cosmopedia", "finemath", "the_stack", "none", "auto"],
         default="auto",
-        help="Pretraining dataset recipe to stream (FineWeb-Edu, Cosmopedia, etc.)",
+        help="Pretraining dataset recipe to stream, or 'none' to use only local data/raw files",
     )
     parser.add_argument("--num-docs", type=int, default=10000, help="Number of documents to stream")
-    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt file to resume training from")
+    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt file to resume training from, or 'auto'")
     parser.add_argument("--max-hours", type=float, default=11.2, help="Max runtime in hours before graceful checkpoint & exit (default: 11.2 for 12h Kaggle limit)")
     parser.add_argument("--run-sft", action="store_true", help="Automatically run SFT instruction tuning immediately after pretraining")
     parser.add_argument("--sft-steps", type=int, default=1500, help="Number of SFT steps if --run-sft is enabled (default: 1500)")
-    parser.add_argument("--hf-repo", type=str, default=None, help="Optional Hugging Face repo ID (e.g. username/zonareth-125m) to push model")
-    parser.add_argument("--hf-token", type=str, default=None, help="Hugging Face user access token (or set HF_TOKEN env var)")
+    parser.add_argument("--hf-repo", type=str, default=None, help="Optional Hugging Face repo ID (e.g. username/veyra-125m) to push model")
+    parser.add_argument("--hf-token", type=str, default=None, help="Hugging Face user access token (prefer HF_TOKEN env var)")
     args = parser.parse_args()
 
     print("\n" + "=" * 70)
-    print("  ZONARETH-LM: KAGGLE GPU TRAINING PIPELINE")
+    print("  VEYRA-LM: KAGGLE/GPU TRAINING PIPELINE")
     print("=" * 70)
 
     # 1. GPU Check
@@ -84,14 +75,13 @@ def main() -> None:
     # 2. Working paths
     is_kaggle = KaggleDatasetAdapter.is_running_on_kaggle()
     candidates = [
-        Path("/kaggle/working/Zonareth"),
-        Path("/kaggle/working/zonareth"),
         Path("/kaggle/working/Veyra"),
         Path("/kaggle/working/veyra"),
+        Path.cwd(),
     ]
     root_dir = next((c for c in candidates if (c / "configs").exists()), Path.cwd())
     output_base = Path("/kaggle/working") if is_kaggle else Path("checkpoints")
-    output_dir = output_base / f"zonareth_{args.model}"
+    output_dir = output_base / f"veyra_{args.model}"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 3. Discover Kaggle input datasets
@@ -115,37 +105,38 @@ def main() -> None:
     total_raw_bytes = sum(f.stat().st_size for f in raw_files if f.exists())
     recipe = args.recipe
     if recipe == "auto":
-        recipe = "zonareth_mix" if total_raw_bytes < 100_000 else "none"
+        recipe = "veyra_mix" if total_raw_bytes < 100_000 else "none"
 
     if recipe != "none":
-        print(f"\n  Activating Dataset Recipe: [{recipe}] (FineWeb-Edu, Cosmopedia, FineMath, The Stack)...")
+        print(f"\n  Activating dataset recipe: [{recipe}] (FineWeb-Edu, Cosmopedia, FineMath, The Stack)...")
         try:
-            try:
-                from zonareth.data.hf_streamer import PretrainingDatasetIngester
-            except ImportError:
-                from veyra.data.hf_streamer import PretrainingDatasetIngester
+            from veyra.data.hf_streamer import PretrainingDatasetIngester
+
             ingester = PretrainingDatasetIngester(raw_dir=root_dir / "data" / "raw")
-            if recipe in ("zonareth_mix", "veyra_mix"):
+            if recipe == "veyra_mix":
                 paths = ingester.build_veyra_curated_recipe(total_docs=args.num_docs)
                 raw_files.extend(paths)
             else:
                 p = ingester.stream_dataset(recipe, num_documents=args.num_docs)
                 raw_files.append(p)
         except Exception as e:
-            print(f"  [INFO] Streaming unavailable ({e}). Falling back to HTTP download...")
-            try:
-                from scripts.download_pretraining_data import download_file, DATASET_URLS
-                dl_path = root_dir / "data" / "raw" / "tinystories_pretrain.txt"
-                download_file(DATASET_URLS["tinystories_sample"], dl_path, max_bytes=20 * 1024 * 1024)
-                if dl_path.exists():
-                    raw_files.append(dl_path)
-            except Exception as e2:
-                print(f"  [WARN] Fallback download failed: {e2}. Generating synthetic expansion...")
-                boot_path = root_dir / "data" / "raw" / "bootstrap_corpus.txt"
-                aug_path = root_dir / "data" / "raw" / "augmented_corpus.txt"
-                base_content = boot_path.read_text(encoding="utf-8") if boot_path.exists() else "ZONARETH.\n"
-                aug_path.write_text((base_content + "\n\n") * 60, encoding="utf-8")
-                raw_files.append(aug_path)
+            print(f"  [WARN] Streaming failed: {e}")
+            if not raw_files:
+                try:
+                    from scripts.download_pretraining_data import download_file, DATASET_URLS
+                    dl_path = root_dir / "data" / "raw" / "tinystories_pretrain.txt"
+                    download_file(DATASET_URLS["tinystories_sample"], dl_path, max_bytes=20 * 1024 * 1024)
+                    if dl_path.exists():
+                        raw_files.append(dl_path)
+                except Exception as e2:
+                    print(f"  [ERROR] Fallback download failed: {e2}")
+            if not raw_files:
+                print(
+                    "  [ERROR] No usable training data. Attach a Kaggle dataset, "
+                    "install the 'datasets' extra, or place files under data/raw/."
+                )
+                sys.exit(1)
+            print("  Continuing with local raw files already present under data/raw/.")
 
     # Deduplicate raw_files
     raw_files = list({f.resolve(): f for f in raw_files if f.exists()}.values())
@@ -153,14 +144,14 @@ def main() -> None:
     # 4. Train or load Tokenizer
     tok_dir = root_dir / "data" / "tokenizer"
     tok_dir.mkdir(parents=True, exist_ok=True)
-    print(f"\n[2/5] Building ZonarethTokenizer...")
+    print(f"\n[2/5] Building VeyraTokenizer...")
     target_vocab = args.vocab_size if args.model != "tiny" else 1024
 
     should_train = True
     if (tok_dir / "vocab.json").exists() and (tok_dir / "merges.json").exists():
-        existing_tok = ZonarethTokenizer.load(tok_dir)
+        existing_tok = VeyraTokenizer.load(tok_dir)
         if existing_tok.vocab_size >= target_vocab:
-            print(f"  Existing ZonarethTokenizer found in {tok_dir} with sufficient vocab ({existing_tok.vocab_size:,}). Loading...")
+            print(f"  Existing VeyraTokenizer found in {tok_dir} with sufficient vocab ({existing_tok.vocab_size:,}). Loading...")
             tokenizer = existing_tok
             should_train = False
         else:
@@ -185,11 +176,11 @@ def main() -> None:
             except Exception:
                 pass
 
-        tokenizer = ZonarethTokenizer(vocab_size=target_vocab)
+        tokenizer = VeyraTokenizer(vocab_size=target_vocab)
         print(f"  Training tokenizer from {len(all_texts)} text blocks (target vocab: {target_vocab})...")
         tokenizer.train_from_texts(all_texts, min_frequency=2, show_progress=True)
         tokenizer.save(tok_dir)
-        print(f"  ZonarethTokenizer trained successfully! Final vocab size: {tokenizer.vocab_size}")
+        print(f"  VeyraTokenizer trained successfully! Final vocab size: {tokenizer.vocab_size}")
 
     # 5. Preprocess & Shard
     print(f"\n[3/5] Preprocessing and Sharding Datasets...")
@@ -216,9 +207,8 @@ def main() -> None:
     print(f"  Sharding complete: {stats['train_sequences']} train sequences, {stats['val_sequences']} val sequences.")
 
     # 6. Load Training Config & Model
-    print(f"\n[4/5] Initializing ZONARETH-LM Architecture ({args.model})...")
+    print(f"\n[4/5] Initializing VEYRA-LM Architecture ({args.model})...")
     model_cfg_candidates = [
-        root_dir / "configs" / "models" / f"zonareth_{args.model}.yaml",
         root_dir / "configs" / "models" / f"veyra_{args.model}.yaml",
     ]
     model_cfg_path = next(p for p in model_cfg_candidates if p.exists())
@@ -227,14 +217,13 @@ def main() -> None:
     model_cfg.context_length = mix_cfg.max_sequence_length
 
     train_cfg_candidates = [
-        root_dir / "configs" / "training" / f"pretrain_zonareth_{args.model}_kaggle.yaml",
-        root_dir / "configs" / "training" / f"pretrain_zonareth_{args.model}.yaml",
         root_dir / "configs" / "training" / f"pretrain_{args.model}_kaggle.yaml",
         root_dir / "configs" / "training" / f"pretrain_{args.model}.yaml",
     ]
     train_cfg_path = next(p for p in train_cfg_candidates if p.exists())
     train_cfg = TrainingConfig.from_yaml(train_cfg_path)
     train_cfg.output_dir = str(output_dir)
+    train_cfg.max_to_keep = max(1, int(args.max_to_keep))
     train_cfg.device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.max_hours:
         if args.run_sft:
@@ -252,7 +241,7 @@ def main() -> None:
     if args.save_interval:
         train_cfg.save_interval = args.save_interval
 
-    model = ZonarethLM(model_cfg)
+    model = VeyraLM(model_cfg)
     print(f"  Model Parameters: {model.get_num_params():,}")
     if train_cfg.max_time_seconds:
         if args.run_sft:
@@ -282,8 +271,8 @@ def main() -> None:
         candidates_to_resume = [
             output_dir / "latest.pt",
             output_dir / "best.pt",
-            Path("/kaggle/working/checkpoints") / f"zonareth_{args.model}" / "latest.pt",
             Path("/kaggle/working/checkpoints") / f"veyra_{args.model}" / "latest.pt",
+            Path("/kaggle/working") / f"veyra_{args.model}" / "latest.pt",
         ]
         # Also check /kaggle/input for any attached previous session datasets
         if is_kaggle:
@@ -300,22 +289,23 @@ def main() -> None:
         print(f"  Resuming training state from: {resume_target}")
         trainer.resume_from_checkpoint(resume_target)
 
-    train_results = trainer.train()
+    trainer.train()
 
-    # 8. Package Artifacts: Separate Lightweight Model (~250MB) from Full Resume Checkpoint
+    # 8. Package Artifacts: Separate Lightweight Model from Full Resume Checkpoint
     print("\n" + "=" * 70)
     print("  PACKAGING ARTIFACTS FOR RELIABLE DOWNLOAD")
     print("=" * 70)
 
-    # 8A. Lightweight Inference Release Package (NO optimizer state, ~250MB for 125M, ~700MB for 350M)
-    release_dir = output_base / f"zonareth_{args.model}_release"
+    # 8A. Lightweight Inference Release Package (NO optimizer state)
+    release_dir = output_base / f"veyra_{args.model}_release"
     release_dir.mkdir(parents=True, exist_ok=True)
     release_tok_dir = release_dir / "tokenizer"
     release_tok_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy tokenizer
     for tf in tok_dir.glob("*"):
-        shutil.copy2(tf, release_tok_dir / tf.name)
+        if tf.is_file():
+            shutil.copy2(tf, release_tok_dir / tf.name)
 
     # Copy clean model weights
     clean_model_pt = output_dir / "model.pt"
@@ -323,10 +313,6 @@ def main() -> None:
         shutil.copy2(clean_model_pt, release_dir / "model.pt")
     elif (output_dir / "latest.pt").exists():
         # Fallback: export clean weights on the fly
-        try:
-            from zonareth.checkpoints.manager import CheckpointManager
-        except ImportError:
-            from veyra.checkpoints.manager import CheckpointManager
         mgr = CheckpointManager(output_dir)
         mgr.export_inference_model(model, model_cfg, release_dir / "model.pt", precision=train_cfg.precision)
 
@@ -334,36 +320,30 @@ def main() -> None:
     model_cfg.to_yaml(release_dir / "model_config.yaml")
 
     # Add standalone inference test runner inside release folder
-    quickstart_code = """# Quickstart Inference for ZONARETH-LM
-import torch
+    quickstart_code = """# Quickstart Inference for VEYRA-LM
 from pathlib import Path
-import yaml
 import sys
 
-from zonareth.model.model import ZonarethLM
-from zonareth.config.model_config import ModelConfig
-from zonareth.tokenizer.bpe import ZonarethTokenizer
-from zonareth.inference.engine import ZonarethInferenceEngine
+from veyra.inference.engine import VeyraInferenceEngine
 
 ckpt_path = Path(__file__).parent / "model.pt"
 tok_path = Path(__file__).parent / "tokenizer"
-cfg_path = Path(__file__).parent / "model_config.yaml"
 
 if not ckpt_path.exists():
     print(f"Error: {ckpt_path} not found.")
     sys.exit(1)
 
-print(f"Loading ZONARETH-LM from {ckpt_path}...")
-engine = ZonarethInferenceEngine.from_checkpoint(str(ckpt_path), str(tok_path))
+print(f"Loading VEYRA-LM from {ckpt_path}...")
+engine = VeyraInferenceEngine.from_checkpoint(str(ckpt_path), str(tok_path), max_new_tokens=50, temperature=0.8)
 prompt = "Once upon a time in a digital realm"
 print(f"Prompt: {prompt}")
-output = engine.generate(prompt, max_new_tokens=50, temperature=0.8)
+output = engine.generate(prompt, context=[])
 print(f"Generated: {output}")
 """
     (release_dir / "quickstart_inference.py").write_text(quickstart_code, encoding="utf-8")
 
     # Create lightweight ZIP
-    model_zip_path = output_base / f"zonareth_{args.model}_model.zip"
+    model_zip_path = output_base / f"veyra_{args.model}_model.zip"
     with zipfile.ZipFile(model_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in release_dir.rglob("*"):
             if f.is_file():
@@ -372,10 +352,10 @@ print(f"Generated: {output}")
     model_zip_size_mb = model_zip_path.stat().st_size / (1024 * 1024)
     print(f"\n  [1/2] Lightweight Model Archive Created (Recommended for Download):")
     print(f"        File : {model_zip_path.resolve()}")
-    print(f"        Size : {model_zip_size_mb:.2f} MB (Small, fast & ready for app.py)")
+    print(f"        Size : {model_zip_size_mb:.2f} MB")
 
-    # 8B. Full Resume Checkpoint Package (Contains single latest.pt for continuing training)
-    resume_zip_path = output_base / f"zonareth_{args.model}_resume_checkpoint.zip"
+    # 8B. Full Resume Checkpoint Package (Contains latest.pt / best.pt for continuing training)
+    resume_zip_path = output_base / f"veyra_{args.model}_resume_checkpoint.zip"
     with zipfile.ZipFile(resume_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         latest_pt = output_dir / "latest.pt"
         if latest_pt.exists():
@@ -384,7 +364,8 @@ print(f"Generated: {output}")
         if best_pt.exists():
             zf.write(best_pt, arcname="checkpoints/best.pt")
         for tf in tok_dir.glob("*"):
-            zf.write(tf, arcname=f"tokenizer/{tf.name}")
+            if tf.is_file():
+                zf.write(tf, arcname=f"tokenizer/{tf.name}")
         zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
 
     resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
@@ -404,7 +385,7 @@ print(f"Generated: {output}")
             api.upload_folder(
                 folder_path=str(release_dir),
                 repo_id=hf_repo,
-                commit_message=f"Auto-upload ZONARETH-{args.model} trained on Kaggle",
+                commit_message=f"Upload VEYRA-{args.model} trained checkpoint",
             )
             print(f"  [SUCCESS] Model pushed to: https://huggingface.co/{hf_repo}")
         except Exception as e:

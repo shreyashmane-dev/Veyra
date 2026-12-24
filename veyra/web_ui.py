@@ -1,23 +1,23 @@
 """
-VEYRA ChatGPT-4 Web Studio
-Local Web Interface styled after ChatGPT-4 for interacting with Veyra-LM.
-Zero external dependencies (uses standard library http.server + SSE streaming).
+VEYRA Web Studio
+
+Local web interface for the VEYRA assistant using only the Python standard
+library (http.server + SSE streaming). The active provider is selected by the
+same provider registry as the CLI and terminal app.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import sys
 import threading
 import time
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from veyra.app import get_active_engine
-from veyra.core.cognitive import CognitiveCore
+from veyra.app import create_assistant
+from veyra.assistant.engine import AssistantEngine
 from veyra.core.state import CognitiveState
+from veyra.knowledge.retrieval import RetrievalEngine
 from veyra.memory.database import MemoryDB
 
 
@@ -26,7 +26,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ChatGPT-4 | Veyra AI</title>
+    <title>VEYRA | Local AI Assistant</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -602,9 +602,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="model-badge">
                 <div class="name">
                     <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#10a37f;"></span>
-                    <span id="badge-model-name">Veyra GPT-4</span>
+                    <span id="badge-model-name">VEYRA</span>
                 </div>
-                <div class="detail" id="badge-model-detail">Neural Multi-Domain (125M)</div>
+                <div class="detail" id="badge-model-detail">Checking active provider...</div>
             </div>
         </div>
     </aside>
@@ -614,12 +614,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <!-- Header -->
         <header>
             <div class="model-selector">
-                <span>Veyra GPT-4</span>
-                <span class="tag-pill" id="header-tag">125M Multi-Domain</span>
+                <span>VEYRA</span>
+                <span class="tag-pill" id="header-tag">Local assistant</span>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </div>
             <div style="font-size:12px; color:var(--text-muted); display:flex; align-items:center; gap:6px;">
-                <span style="width:7px; height:7px; border-radius:50%; background:#10a37f;"></span> Local Inference Active
+                <span style="width:7px; height:7px; border-radius:50%; background:#10a37f;"></span> Provider registry active
             </div>
         </header>
 
@@ -663,12 +663,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <!-- Input Capsule -->
         <div class="dock">
             <div class="input-pill">
-                <textarea id="prompt-input" rows="1" placeholder="Message Veyra GPT-4..." oninput="autoGrow(this)" onkeydown="handleKeyDown(event)"></textarea>
+                <textarea id="prompt-input" rows="1" placeholder="Message VEYRA..." oninput="autoGrow(this)" onkeydown="handleKeyDown(event)"></textarea>
                 <button class="send-btn" id="send-btn" onclick="sendMessage()">
                     <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></line><polyline points="5 12 12 5 19 12" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"></polyline></svg>
                 </button>
             </div>
-            <div class="disclaimer">Veyra GPT-4 is an autonomous local model. Trained on literature, coding, science and mathematics.</div>
+            <div class="disclaimer">VEYRA answers with the configured provider. If no trained or remote model is available, it uses the deterministic offline fallback and says so.</div>
         </div>
     </main>
 
@@ -865,8 +865,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 const res = await fetch('/api/info');
                 const data = await res.json();
                 if (data.model_name) {
+                    document.getElementById('badge-model-name').innerText = data.model_name;
                     document.getElementById('header-tag').innerText = data.model_name;
-                    document.getElementById('badge-model-name').innerText = "Veyra GPT-4";
                     document.getElementById('badge-model-detail').innerText = `${data.model_desc}`;
                 }
             } catch (e) {}
@@ -878,9 +878,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 
 class VeyraHTTPHandler(BaseHTTPRequestHandler):
-    core: CognitiveCore | None = None
-    engine_desc: str = "Veyra-Instruct (125M)"
-    model_desc: str = "checkpoints/veyra_instruct_125m/model.pt"
+    core: AssistantEngine | None = None
+    engine_desc: str = "VEYRA starter (deterministic fallback)"
+    model_desc: str = "No trained checkpoint connected"
 
     def log_message(self, format: str, *args) -> None:
         # Suppress noisy standard HTTP logs, keep terminal clean
@@ -900,7 +900,7 @@ class VeyraHTTPHandler(BaseHTTPRequestHandler):
                 "model_name": self.engine_desc,
                 "model_desc": self.model_desc,
                 "status": "online",
-                "capabilities": ["Literature", "Python Coding", "Poetry", "Physics", "Mathematics"]
+                "capabilities": ["Memory", "Knowledge/RAG", "Safe calculator", "File tools"],
             }
             self.wfile.write(json.dumps(info).encode("utf-8"))
         else:
@@ -910,7 +910,7 @@ class VeyraHTTPHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.path == "/api/clear":
             if self.core:
-                self.core.memory.clear_recent(50)
+                self.core.handle("/clear")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -932,7 +932,6 @@ class VeyraHTTPHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
@@ -969,22 +968,33 @@ def launch_server(port: int = 7860, open_browser: bool = True) -> None:
     root = Path.home() / ".veyra"
     root.mkdir(parents=True, exist_ok=True)
     memory = MemoryDB(root / "memory.db")
+    retrieval = RetrievalEngine(root / "knowledge.db")
     state = CognitiveState()
 
     print("\n" + "=" * 60)
-    print("       🧠 VEYRA CHATGPT-4 WEB STUDIO INITIALIZATION")
+    print("       VEYRA WEB STUDIO INITIALIZATION")
     print("=" * 60)
-    print("Loading active neural checkpoints & tokenizer...")
-    engine, engine_desc, model_desc = get_active_engine(memory)
-    core = CognitiveCore(engine=engine, memory=memory, state=state)
+    assistant, _registry, provider = create_assistant(
+        memory,
+        retrieval=retrieval,
+        state=state,
+        workspace_root=Path.cwd(),
+    )
+    info = provider.info()
+    engine_desc = info.name
+    model_desc = (
+        info.metadata.get("checkpoint")
+        or info.metadata.get("model_name")
+        or info.reason
+    )
 
-    VeyraHTTPHandler.core = core
+    VeyraHTTPHandler.core = assistant
     VeyraHTTPHandler.engine_desc = engine_desc
     VeyraHTTPHandler.model_desc = model_desc
 
-    print(f"✅ Active Engine: {engine_desc}")
-    print(f"✅ Checkpoint   : {model_desc}")
-    print(f"🚀 Server Port  : http://localhost:{port}")
+    print(f"  Active Provider : {engine_desc}")
+    print(f"  Model / Detail  : {model_desc}")
+    print(f"  Server URL      : http://localhost:{port}")
     print("=" * 60 + "\n")
 
     if open_browser:
@@ -998,13 +1008,16 @@ def launch_server(port: int = 7860, open_browser: bool = True) -> None:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[INFO] Veyra ChatGPT-4 Web Studio shutting down.")
+        print("\n[INFO] VEYRA Web Studio shutting down.")
         server.server_close()
+    finally:
+        retrieval.close()
+        memory.close()
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Veyra ChatGPT-4 Web Studio")
+    parser = argparse.ArgumentParser(description="VEYRA Web Studio")
     parser.add_argument("--port", type=int, default=7860, help="Web server port (default: 7860)")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open browser")
     args = parser.parse_args()

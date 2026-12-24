@@ -56,7 +56,13 @@ class ModelEvaluator:
                 break
 
         if total_tokens == 0:
-            return {"loss": 0.0, "perplexity": 1.0}
+            return {
+                "loss": None,
+                "perplexity": None,
+                "tokens_evaluated": 0,
+                "batches_evaluated": 0,
+                "empty": True,
+            }
 
         avg_loss = total_loss / total_tokens
         ppl = math.exp(min(avg_loss, 50.0))

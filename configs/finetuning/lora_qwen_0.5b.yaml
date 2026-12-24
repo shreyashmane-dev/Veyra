@@ -1,0 +1,39 @@
+# Standard LoRA (no base quantization) for a CUDA GPU with enough VRAM.
+adapter_name: veyra-adapter-lora-0.5b
+base_model: Qwen/Qwen2.5-0.5B-Instruct
+output_dir: adapters/veyra-adapter-lora-0.5b
+method: lora
+
+dataset_path: data/processed/sft/train.jsonl
+eval_dataset_path: data/processed/sft/val.jsonl
+dataset_manifest: data/processed/sft/manifest.json
+
+max_seq_length: 1024
+rank: 16
+alpha: 32
+dropout: 0.05
+target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+load_in_4bit: false
+max_steps: 60
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 0.0002
+warmup_steps: 5
+logging_steps: 1
+save_steps: 30
+eval_steps: 30
+max_grad_norm: 0.3
+optim: adamw_torch
+lr_scheduler_type: cosine
+seed: 42
+packing: false
+report_to: none
+gradient_checkpointing: true

@@ -1,122 +1,119 @@
 # Training VEYRA-LM on Kaggle GPU
 
-This guide provides instructions for training **VEYRA-LM** on Kaggle using free NVIDIA GPUs (Tesla T4 or P100) with mixed precision and gradient accumulation.
+This guide covers the **custom VEYRA-LM Transformer** track on Kaggle's free
+NVIDIA GPUs (T4 x2 / P100). It does not describe LoRA/QLoRA on a Hugging Face
+base model; for that track use `configs/finetuning/` and
+`python -m veyra.cli.main train qlora` on a CUDA environment.
 
----
+> Environment note: this guide documents the pipeline implemented in the repo.
+> The development machine has no CUDA GPU, so a real Kaggle/GPU run was not
+> executed while preparing this repository. Check actual logs and metrics from
+> your run.
 
 ## Prerequisites
 
-1. A free Kaggle account ([kaggle.com](https://www.kaggle.com)).
-2. Phone verification on Kaggle (required to access free GPU accelerators and internet connectivity).
+1. A Kaggle account with phone verification (needed for GPU and Internet).
+2. In the notebook sidebar: **Accelerator = GPU T4 x2 or GPU P100**,
+   **Internet = On**.
 
----
+## Option A: Notebook (recommended)
 
-## Step 1: Create a Kaggle Notebook
+The repository ships generated notebooks:
 
-1. Go to [kaggle.com/code](https://www.kaggle.com/code) and click **"New Notebook"**.
-2. In the right-hand sidebar under **Notebook Options**:
-   - **Accelerator**: Select **GPU T4 x2** or **GPU P100**.
-   - **Internet**: Toggle to **On**.
-   - **Language**: Python.
+- `kings.ipynb` / `scripts/kaggle_notebook.ipynb` — master pretraining + optional
+  SFT workflow.
+- `kaggle_sft_runner/kings.ipynb` — VEYRA-Instruct SFT only (attach a pretrained
+  checkpoint as Kaggle input data).
 
----
+Regenerate them from source with:
 
-## Step 2: Clone & Set Up the Repository
+```bash
+python scripts/build_kaggle_master_notebook.py
+python scripts/build_sft_notebook.py
+```
 
-In the first cell of your Kaggle notebook, run:
+The master notebook verifies the GPU, clones
+`https://github.com/shreyashmane-dev/Veyra.git`, installs the package with the
+`data` extra, and invokes `scripts/run_kaggle_pipeline.py`.
+
+## Option B: Manual cells
 
 ```bash
 !git clone https://github.com/shreyashmane-dev/Veyra.git
 %cd Veyra
 !pip install -e . -q
-```
-
----
-
-## Step 3: Verify GPU Detection
-
-In the next cell, run the VEYRA system diagnostic to verify your Kaggle GPU:
-
-```bash
+!pip install datasets huggingface_hub -q
 !python -m veyra.cli.main system
 ```
 
-You should see:
-```text
-CUDA Available   : True
-GPU 0            : Tesla T4 (or Tesla P100) (15.8 GB VRAM)
-```
-
----
-
-## Step 4: Launch Training Pipeline
-
-### Option A: Full-Scale Overnight Training (Pretraining 8,000 steps + SFT Instruct 1,500 steps)
-*Recommended for full conversational intelligence, poetry, coding, and mathematical reasoning:*
+Pretraining (streams from Hugging Face datasets; requires Internet and the
+`datasets` package):
 
 ```bash
 !python scripts/run_kaggle_pipeline.py \
     --model 125m \
-    --steps 8000 \
+    --steps 2500 \
     --batch-size 8 \
-    --num-docs 25000 \
+    --num-docs 10000 \
     --save-interval 500 \
     --max-to-keep 2 \
-    --run-sft \
-    --sft-steps 1500
+    --max-hours 11.2 \
+    --recipe veyra_mix
 ```
 
-This automated runner:
-1. Streams 25,000 multi-domain documents (*FineWeb-Edu*, *Cosmopedia*, *FineMath*, *The Stack*, *SlimPajama*).
-2. Builds the optimal 8,192 BPE tokenizer in ~10 seconds.
-3. Pretrains the 85.5M parameter Transformer on GPU with mixed precision and AdamW.
-4. Keeps only the 2 latest step checkpoints + `best.pt` so Kaggle disk never runs out of space.
-5. Immediately chains into **SFT instruction tuning** on *OpenHermes 2.5* (poems & conversation), *CodeAlpaca* (coding), and *GSM8K* (math).
-6. Automatically packages the final model into `/kaggle/working/veyra_instruct_125m_model.zip`.
+Useful flags:
 
-### Option B: Pretraining Only (No SFT)
+- `--model tiny|125m|350m`
+- `--recipe veyra_mix|fineweb_edu|cosmopedia|finemath|the_stack|none|auto`
+- `--num-docs N` documents to stream per recipe
+- `--resume auto` or a checkpoint path to continue training
+- `--run-sft` chains `scripts/run_sft_pipeline.py` after pretraining
+  (`--sft-steps N`)
+- `--hf-repo owner/name` optional Hugging Face push (set `HF_TOKEN` in the
+  environment; do not paste tokens into committed files)
+
+If dataset streaming and fallback download both fail and no local files exist,
+the runner exits with an error instead of fabricating synthetic data.
+
+## Artifacts
+
+The pretraining runner writes to `/kaggle/working/` (or `checkpoints/` locally):
+
+- `veyra_125m_release/` — clean inference weights (`model.pt`), tokenizer,
+  `model_config.yaml`, and `quickstart_inference.py`.
+- `veyra_125m_model.zip` — zipped release directory for download.
+- `veyra_125m_resume_checkpoint.zip` — latest/best checkpoint plus tokenizer
+  and model config for resuming training.
+- `veyra_125m/` — training directory with `metrics.jsonl`, `manifest.json`,
+  rolling checkpoints, `latest.pt`/`best.pt`.
+
+With `--run-sft`, `scripts/run_sft_pipeline.py` writes to
+`/kaggle/working/checkpoints/veyra_instruct_125m/` and packages
+`/kaggle/working/veyra_instruct_125m_model.zip`.
+
+## Using the result locally
+
+Extract the model zip so that files are arranged like:
+
+```text
+checkpoints/veyra_125m/model.pt
+checkpoints/veyra_125m/tokenizer/...
+checkpoints/veyra_125m/model_config.yaml
+```
+
+and point `configs/providers.yaml` at those paths, or use the existing
+`veyra-lm` / `veyra-instruct` entries. Then verify locally:
 
 ```bash
-!python scripts/run_kaggle_pipeline.py --model 125m --steps 5000 --batch-size 8 --num-docs 15000
-```
-
-### Option B: Quick Verification Run (VEYRA-TINY)
-
-If you want a 1-minute test to verify the GPU loop:
-
-```bash
-!python scripts/run_kaggle_pipeline.py --model tiny --steps 100
-```
-
----
-
-## Step 5: (Optional) Adding External Kaggle Datasets
-
-To train on large public corpora:
-1. In your Kaggle notebook, click **"+ Add Data"** in the top right.
-2. Search and attach any dataset (e.g. `tinystories`, `wikitext`, `python-code-dataset`).
-3. VEYRA's `KaggleDatasetAdapter` will automatically discover datasets in `/kaggle/input/`, stage them, clean them, and incorporate them into the training shards!
-
----
-
-## Step 6: Download Checkpoint to Your Local Machine
-
-Once training completes:
-1. Look at the right sidebar under **Output** (`/kaggle/working/`).
-2. You will see `veyra_125m_artifacts.zip`.
-3. Click the three dots next to the file and select **Download**.
-4. On your local machine, extract the zip file:
-   - Put checkpoints into: `d:\Projects\veyra\checkpoints\veyra_125m\`
-   - Put tokenizer into: `d:\Projects\veyra\data\tokenizer\`
-
----
-
-## Step 7: Launch VEYRA Locally with the Trained Model
-
-Once downloaded, start VEYRA locally:
-
-```powershell
+python -m veyra.cli.main models list
+python -m veyra.cli.main evaluate --suite smoke
 python -m veyra
 ```
 
-VEYRA will detect your newly trained `VEYRA-125M` weights and launch the cognitive terminal assistant powered by your model!
+Do not commit checkpoints, zip archives or datasets to Git.
+
+## External data
+
+Use **Add Data** in Kaggle to attach a dataset. The runner discovers directories
+under `/kaggle/input/`, stages the first supported text/jsonl/csv file and adds
+it as a training source. Only use data whose license/terms permit training.

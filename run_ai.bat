@@ -1,13 +1,11 @@
-@echo off
+﻿@echo off
 title VEYRA AI Assistant
-cd /d "D:\Projects\veyra"
-set "PATH=C:\Users\shreyash\AppData\Local\Python\bin;%PATH%"
+cd /d "%~dp0"
 
 echo Starting VEYRA AI...
-python app.py
+python -m veyra
 if %errorlevel% neq 0 (
     echo.
-    echo [Fallback] Trying direct Python 3.14 runtime...
-    "%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe" app.py
+    echo Failed to start with `python -m veyra`. Check that Python and dependencies are installed.
 )
 pause

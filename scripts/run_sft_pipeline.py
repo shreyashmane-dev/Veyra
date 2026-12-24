@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Run Supervised Fine-Tuning (SFT) to produce VEYRA-INSTRUCT.
+"""Run supervised fine-tuning (SFT) to produce VEYRA-Instruct.
 
-This turns the raw language model into a helpful, conversational, reasoning assistant
-like models running in Ollama (Llama-3-Instruct / Mistral-Instruct).
+This fine-tunes a pretrained custom VEYRA-LM checkpoint on instruction data
+using the in-repo SFTTrainer. It is independent of the external-base-model
+VEYRA-Adapter (LoRA/QLoRA) path configured under ``configs/finetuning/``.
 
 Usage:
-    !python scripts/run_sft_pipeline.py --base-checkpoint checkpoints/veyra_125m/latest.pt --dataset openhermes --steps 1000
+    python scripts/run_sft_pipeline.py --base-checkpoint checkpoints/veyra_125m/model.pt --dataset all_mix --steps 1000
 """
 
 from __future__ import annotations
@@ -43,12 +44,21 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=1500, help="SFT training steps")
     parser.add_argument("--batch-size", type=int, default=8, help="Batch size")
     parser.add_argument("--lr", type=float, default=3e-5, help="Learning rate for SFT")
-    parser.add_argument("--output-dir", default="/kaggle/working/checkpoints/veyra_instruct_125m")
+    default_output = (
+        "/kaggle/working/checkpoints/veyra_instruct_125m"
+        if Path("/kaggle/working").exists()
+        else "checkpoints/veyra_instruct_125m"
+    )
+    parser.add_argument("--output-dir", default=default_output)
+    parser.add_argument(
+        "--allow-random-init",
+        action="store_true",
+        help="Explicitly allow SFT from a randomly initialized model when no base checkpoint is given",
+    )
     args = parser.parse_args()
 
     print("\n" + "=" * 70)
     print("  VEYRA-INSTRUCT: SUPERVISED FINE-TUNING PIPELINE")
-    print("  (Transforming Base Model into an Ollama-Grade Assistant)")
     print("=" * 70)
 
     # 1. Load Tokenizer
@@ -60,21 +70,30 @@ def main() -> None:
     print(f"  Tokenizer Loaded (Vocab: {tokenizer.vocab_size:,})")
 
     # 2. Load Base Model
-    if args.base_checkpoint and Path(args.base_checkpoint).exists():
-        print(f"  Loading Pretrained Base Model from: {args.base_checkpoint}")
+    if args.base_checkpoint:
+        if not Path(args.base_checkpoint).exists():
+            print(f"Error: base checkpoint not found at {args.base_checkpoint}")
+            sys.exit(1)
+        print(f"  Loading pretrained base model from: {args.base_checkpoint}")
         model, _ = CheckpointManager.load_checkpoint(args.base_checkpoint)
-    else:
-        print("  [INFO] No base checkpoint specified or found. Initializing 125M architecture...")
+    elif args.allow_random_init:
+        print("  [WARN] --allow-random-init set: initializing 125M architecture from scratch.")
         cfg = ModelConfig.from_yaml("configs/models/veyra_125m.yaml")
         cfg.vocab_size = tokenizer.vocab_size
         model = VeyraLM(cfg)
+    else:
+        print(
+            "Error: no --base-checkpoint supplied. Refusing to call a randomly initialized "
+            "model VEYRA-Instruct; pass --allow-random-init to override."
+        )
+        sys.exit(1)
 
     # 3. Ingest Instruction Dataset
     ingester = InstructionDataIngester()
     samples: list[dict[str, str]] = []
     try:
         if args.dataset == "all_mix":
-            print(f"  Ingesting All-Mix: OpenHermes (Literature/Poems/Essays) + CodeAlpaca (Coding) + GSM8K (Math) + SciQ (Physics/STEM)...")
+            print("  Ingesting All-Mix: OpenHermes + CodeAlpaca + GSM8K + SciQ...")
             oh_count = int(args.samples * 0.30)
             code_count = int(args.samples * 0.25)
             math_count = int(args.samples * 0.25)
@@ -111,10 +130,10 @@ def main() -> None:
             {"prompt": "Write a Python function to check if a number is prime.", "response": "```python\ndef is_prime(n: int) -> bool:\n    if n <= 1:\n        return False\n    if n <= 3:\n        return True\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n```"},
             {"prompt": "Write a Python function to compute the factorial of n recursively.", "response": "```python\ndef factorial(n: int) -> int:\n    if n < 0:\n        raise ValueError('Factorial is not defined for negative numbers.')\n    if n in (0, 1):\n        return 1\n    return n * factorial(n - 1)\n```"},
         ]
-        # Multiply foundational anchors so they are deeply internalized
-        samples.extend(foundational_anchors * 30)
+        # Small set of foundational anchors, used once (never duplicated hundreds of times).
+        samples.extend(foundational_anchors)
     except Exception as e:
-        print(f"  [WARN] Could not stream from HF ({e}). Using built-in comprehensive instruction seeds...")
+        print(f"  [WARN] Could not stream from HF ({e}). Using built-in seed examples once.")
         samples = [
             # Literature & Essays
             {"prompt": "Write a critical essay examining the themes of mortality and ambition in Shakespeare's Macbeth.", "response": "In Shakespeare's *Macbeth*, ambition operates not as a virtuous pursuit of greatness, but as a corrosive force that systematically dismantles human morality and psychological cohesion. From the moment the Weird Sisters ignite Macbeth's dormant desires, his trajectory becomes an agonizing study in existential degradation. The infamous soliloquy in Act V ('Tomorrow, and tomorrow, and tomorrow') reflects the ultimate vacuum of unrestrained ambition: when power is obtained through moral transgression, time itself ceases to hold meaning, reducing human existence to a brief, tragic pantomime."},
@@ -136,20 +155,50 @@ def main() -> None:
             # Coding & Computer Science
             {"prompt": "Write a Python function to check if a string is a palindrome with O(1) extra space.", "response": "def is_palindrome(s: str) -> bool:\n    left, right = 0, len(s) - 1\n    while left < right:\n        while left < right and not s[left].isalnum():\n            left += 1\n        while left < right and not s[right].isalnum():\n            right -= 1\n        if s[left].lower() != s[right].lower():\n            return False\n        left += 1\n        right -= 1\n    return True"},
             {"prompt": "Explain how an operating system manages virtual memory using page tables and the MMU.", "response": "An operating system manages virtual memory by decoupling a process's virtual address space from physical RAM:\n1. Paging: Memory is partitioned into uniform blocks (pages, typically 4KB).\n2. Page Tables: Multi-level page tables map virtual page numbers (VPN) to physical frame numbers (PFN).\n3. MMU & TLB: The hardware Memory Management Unit translates addresses at runtime, caching frequent translations in the Translation Lookaside Buffer (TLB).\n4. Page Faults: When a requested page is not in physical RAM, an interrupt (page fault) occurs, prompting the OS kernel to page the data in from disk storage."},
-        ] * 60
+        ]
+        samples = list(samples)
 
-    dataset = InstructionDataset(samples, tokenizer=tokenizer, max_length=512)
+    # Deduplicate and drop empty examples before tokenizing.
+    seen: set[tuple[str, str]] = set()
+    cleaned: list[dict[str, str]] = []
+    for item in samples:
+        prompt = str(item.get("prompt", "")).strip()
+        response = str(item.get("response", "")).strip()
+        if not prompt or not response:
+            continue
+        key = (prompt, response)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"prompt": prompt, "response": response})
+
+    if len(cleaned) < 10:
+        print(f"Error: only {len(cleaned)} usable instruction samples found; refusing to train.")
+        sys.exit(1)
+
+    # Hold out a deterministic validation split when enough data exists.
+    val_dataset = None
+    eval_samples = cleaned[::10] if len(cleaned) >= 100 else []
+    train_samples = [s for i, s in enumerate(cleaned) if not (len(cleaned) >= 100 and i % 10 == 0)] if eval_samples else cleaned
+    if eval_samples:
+        val_dataset = InstructionDataset(eval_samples, tokenizer=tokenizer, max_length=512)
+        print(f"  Validation samples: {len(eval_samples):,}")
+    dataset = InstructionDataset(train_samples, tokenizer=tokenizer, max_length=512)
     print(f"  Prepared {len(dataset):,} prompt-masked training sequences.")
 
     # 4. Run SFT Trainer
+    precision = "float16" if torch.cuda.is_available() else "float32"
     trainer = SFTTrainer(
         model=model,
         train_dataset=dataset,
+        val_dataset=val_dataset,
         output_dir=args.output_dir,
         learning_rate=args.lr,
         max_steps=args.steps,
         batch_size=args.batch_size,
         gradient_accumulation_steps=4,
+        precision=precision,
+        eval_interval=100 if val_dataset else 0,
     )
     results = trainer.train()
     print(f"  SFT Training Finished! Checkpoint saved to: {results['checkpoint']}")
@@ -164,7 +213,7 @@ def main() -> None:
         model=model,
         model_config=model.config,
         export_path=release_dir / "model.pt",
-        precision="bfloat16" if torch.cuda.is_available() else "float32",
+        precision=precision,
     )
     model.config.to_yaml(release_dir / "model_config.yaml")
 
@@ -175,20 +224,18 @@ def main() -> None:
             shutil.copy2(tf, rel_tok_dir / tf.name)
 
     output_base = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("checkpoints")
+    output_base.mkdir(parents=True, exist_ok=True)
     zip_path = output_base / "veyra_instruct_125m_model.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in release_dir.rglob("*"):
             if f.is_file():
                 zf.write(f, arcname=f.relative_to(release_dir))
 
-    alias_zip = output_base / "zonareth_instruct_125m_model.zip"
-    shutil.copy2(zip_path, alias_zip)
-
     size_mb = zip_path.stat().st_size / (1024 * 1024)
     print("\n" + "=" * 70)
     print("  VEYRA-INSTRUCT MODEL PACKAGED FOR DOWNLOAD!")
     print(f"  File : {zip_path.resolve()} ({size_mb:.2f} MB)")
-    print("  Ready to download from Kaggle Output tab and run in app.py!")
+    print("  Extract into checkpoints/veyra_instruct_125m/ or point provider config at it.")
     print("=" * 70 + "\n")
 
 

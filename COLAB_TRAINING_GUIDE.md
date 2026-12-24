@@ -1,113 +1,68 @@
-# 🚀 Google Colab Training Manual for ZONARETH-LM
+# Google Colab Training Guide for VEYRA-LM
 
-This guide walks you through training **ZONARETH-LM** on **Google Colab** using free cloud GPUs (NVIDIA T4).
+This guide covers the custom **VEYRA-LM Transformer** track on Google Colab.
+The generated notebook is `scripts/colab_notebook.ipynb`.
 
----
+> Environment note: Colab GPU training was **not** executed while preparing
+> this repository (the development machine has no CUDA GPU). Use the notebook
+> logs to verify actual results.
 
-## ⚡ Quick Start (5 Steps)
+## Steps
 
-### Step 1: Open Google Colab
-1. Go to [colab.research.google.com](https://colab.research.google.com/).
-2. Click **New Notebook** (or click **Upload** and upload [scripts/colab_notebook.ipynb](file:///d:/Projects/veyra/scripts/colab_notebook.ipynb)).
+1. Open Colab and choose **Runtime -> Change runtime type -> GPU** (T4 is
+   sufficient for tiny/125M experiments; larger models need more VRAM or a
+   smaller batch/sequence length).
+2. Clone the repository and install the package:
 
----
-
-### Step 2: Enable GPU Acceleration
-Google Colab defaults to CPU. You must switch it to GPU before training:
-1. In the top navigation bar, click **Runtime** ➔ **Change runtime type**.
-2. Under **Hardware accelerator**, select **T4 GPU** (free tier).
-3. Click **Save**.
-4. *(Optional verification)* Run this in a cell to check your GPU:
    ```python
-   !nvidia-smi
+   !git clone https://github.com/shreyashmane-dev/Veyra.git /content/Veyra
+   %cd /content/Veyra
+   !pip install -e . -q
+   !pip install datasets huggingface_hub -q
    ```
 
----
+3. Verify the environment:
 
-### Step 3: Clone Repository & Install Dependencies
-In the first code cell, paste and run:
+   ```python
+   !python -m veyra.cli.main system
+   ```
+
+4. Run a tiny verification job first:
+
+   ```python
+   !python scripts/run_kaggle_pipeline.py --model tiny --steps 100 --batch-size 8 --recipe none --max-hours 1
+   ```
+
+   With `--recipe none` the runner uses local files in `data/raw/`. For a larger
+   run, use `--recipe veyra_mix --num-docs 10000` with Internet enabled.
+
+5. Optional SFT (VEYRA-Instruct) on the trained checkpoint:
+
+   ```python
+   !python scripts/run_sft_pipeline.py \
+       --base-checkpoint /content/checkpoints/veyra_tiny/best.pt \
+       --tokenizer /content/checkpoints/veyra_tiny/tokenizer \
+       --dataset all_mix --steps 100 --batch-size 4 \
+       --output-dir /content/checkpoints/veyra_instruct_tiny
+   ```
+
+The script refuses to train from a randomly initialized model unless
+`--allow-random-init` is explicitly passed.
+
+6. Download the produced zip archives from `/content/` (or the Files sidebar)
+   and configure `configs/providers.yaml` locally to point at them.
+
+## LoRA / QLoRA path
+
+To train **VEYRA-Adapter** on a Hugging Face base model (for example
+Qwen2.5-0.5B-Instruct) on a CUDA runtime:
+
 ```python
-# Clone project & install dependencies
-!git clone https://github.com/shreyashmane-dev/Veyra.git
-%cd Veyra
-!pip install -e . -q
-!pip install datasets tqdm pyyaml -q
-print("✅ ZONARETH environment ready!")
+!pip install -e ".[finetune]"
+!python -m veyra.cli.main train prepare --source data/raw/sft.jsonl --output data/processed/sft
+!python -m veyra.cli.main train qlora --config configs/finetuning/qlora_qwen_0.5b.yaml --dry-run
+!python -m veyra.cli.main train qlora --config configs/finetuning/qlora_qwen_0.5b.yaml
 ```
 
----
-
-### Step 4: Launch Training Pipeline
-In the next code cell, run the automated training pipeline:
-
-#### Recommended: Standard ZONARETH-125M LLM
-```python
-!python scripts/run_kaggle_pipeline.py --model 125m --steps 2500 --batch-size 8
-```
-
-#### Quick Test: ZONARETH-Tiny (~2 minutes)
-```python
-!python scripts/run_kaggle_pipeline.py --model tiny --steps 300 --batch-size 4
-```
-
-**What the pipeline does automatically:**
-1. Downloads / streams high-quality pretraining data (TinyStories & FineWeb-Edu).
-2. Trains the Byte-Pair Encoding (`ZonarethTokenizer`).
-3. Shards tokens into binary `.pt` files.
-4. Trains the `ZonarethLM` Transformer with FP16 precision, Rotary Position Embeddings (RoPE), SwiGLU, and Cosine learning rate scheduling.
-5. Saves checkpoints and packages everything into a `.zip` archive.
-
----
-
-### Step 5: Test the Trained Model in Colab
-Test your newly trained model with a prompt right inside Colab:
-```python
-from pathlib import Path
-from zonareth.inference.engine import ZonarethInferenceEngine
-
-ckpt = "checkpoints/zonareth_125m/latest.pt"
-tok = "data/tokenizer"
-
-engine = ZonarethInferenceEngine.from_checkpoint(ckpt, tok)
-
-prompt = "Once upon a time, in a futuristic city,"
-print("ZONARETH >", engine.generate(prompt, max_new_tokens=80, temperature=0.8))
-```
-
----
-
-### Step 6: Download Your Trained Weights
-Download your trained model archive (`.zip`) directly to your computer:
-```python
-from google.colab import files
-import glob
-
-zip_files = glob.glob("*.zip") + glob.glob("checkpoints/*.zip")
-if zip_files:
-    print(f"Downloading {zip_files[0]}...")
-    files.download(zip_files[0])
-```
-*(Or click the folder icon on the left sidebar of Colab, locate `zonareth_125m_artifacts.zip`, and click **Download**).*
-
----
-
-## 💾 Optional: Save Checkpoints to Google Drive
-
-To avoid losing progress if Colab disconnects:
-```python
-from google.colab import drive
-drive.mount('/content/drive')
-
-# Copy checkpoints to Google Drive
-!cp -r checkpoints /content/drive/MyDrive/ZONARETH_Checkpoints/
-```
-
----
-
-## 📁 Using Custom Training Data on Colab
-
-If you want to train ZONARETH on your own text:
-1. Click the **Folder icon** on the left sidebar in Colab.
-2. Navigate to `Veyra/data/raw/`.
-3. Drag and drop your `.txt` or `.jsonl` files into `data/raw/`.
-4. Run Step 4—the pipeline will automatically detect and ingest your files!
+That path requires `unsloth`, `transformers`, `peft`, `trl`, `bitsandbytes`,
+`datasets` and a CUDA GPU; it was not executed on the development machine.

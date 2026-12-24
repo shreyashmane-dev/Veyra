@@ -72,7 +72,9 @@ class SFTTrainer:
         self.device = torch.device(device)
         if self.precision == "float16" and self.device.type != "cuda":
             raise ValueError("float16 mixed precision requires CUDA; use float32 or bfloat16 on CPU")
-        self.model.to(self.device)
+        # Keep master weights in float32 even when loading an fp16/bf16 exported model.pt
+        # so AMP GradScaler.unscale_() never fails with "Attempting to unscale FP16 gradients".
+        self.model.to(device=self.device, dtype=torch.float32)
 
         self.checkpoint_mgr = CheckpointManager(self.output_dir)
         self.optimizer = torch.optim.AdamW(

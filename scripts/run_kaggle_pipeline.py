@@ -51,7 +51,13 @@ def main() -> None:
         help="Pretraining dataset recipe to stream, or 'none' to use only local data/raw files",
     )
     parser.add_argument("--num-docs", type=int, default=10000, help="Number of documents to stream")
-    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt file to resume training from, or 'auto'")
+    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt file to resume training from, 'auto', or 'none'")
+    parser.add_argument(
+        "--resume-zip-mode",
+        choices=["full", "latest_only", "none"],
+        default="full",
+        help="What to include in *_resume_checkpoint.zip: 'full' (latest+best), 'latest_only' (smaller for Kaggle 20 GB disk), or 'none'",
+    )
     parser.add_argument("--max-hours", type=float, default=11.2, help="Max runtime in hours before graceful checkpoint & exit (default: 11.2 for 12h Kaggle limit)")
     parser.add_argument("--run-sft", action="store_true", help="Automatically run SFT instruction tuning immediately after pretraining")
     parser.add_argument("--sft-steps", type=int, default=1500, help="Number of SFT steps if --run-sft is enabled (default: 1500)")
@@ -272,8 +278,12 @@ def main() -> None:
     )
 
     resume_target = args.resume
-    if not resume_target or resume_target.lower() == "auto":
-        # Check if a previous checkpoint exists to resume automatically
+    if resume_target and resume_target.lower() == "none":
+        resume_target = None
+    elif not resume_target or resume_target.lower() == "auto":
+        resume_target = None
+        # Check if a previous checkpoint for this model size exists to resume automatically
+        other_sizes = {"tiny", "125m", "350m"} - {args.model}
         candidates_to_resume = [
             output_dir / "latest.pt",
             output_dir / "best.pt",
@@ -282,8 +292,11 @@ def main() -> None:
         ]
         # Also check /kaggle/input for any attached previous session datasets
         if is_kaggle:
-            candidates_to_resume.extend(list(Path("/kaggle/input").rglob("*latest.pt")))
-            candidates_to_resume.extend(list(Path("/kaggle/input").rglob("*best.pt")))
+            input_ckpts = list(Path("/kaggle/input").rglob("*latest.pt")) + list(Path("/kaggle/input").rglob("*best.pt"))
+            for p in sorted(input_ckpts):
+                p_str = str(p).lower()
+                if args.model.lower() in p_str or not any(s in p_str for s in other_sizes):
+                    candidates_to_resume.append(p)
 
         for c in candidates_to_resume:
             if c.exists():
@@ -361,23 +374,36 @@ print(f"Generated: {output}")
     print(f"        Size : {model_zip_size_mb:.2f} MB")
 
     # 8B. Full Resume Checkpoint Package (Contains latest.pt / best.pt for continuing training)
-    resume_zip_path = output_base / f"veyra_{args.model}_resume_checkpoint.zip"
-    with zipfile.ZipFile(resume_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        latest_pt = output_dir / "latest.pt"
-        if latest_pt.exists():
-            zf.write(latest_pt, arcname="checkpoints/latest.pt")
-        best_pt = output_dir / "best.pt"
-        if best_pt.exists():
-            zf.write(best_pt, arcname="checkpoints/best.pt")
-        for tf in tok_dir.glob("*"):
-            if tf.is_file():
-                zf.write(tf, arcname=f"tokenizer/{tf.name}")
-        zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
+    latest_pt = output_dir / "latest.pt"
+    best_pt = output_dir / "best.pt"
+    if latest_pt.exists():
+        # Rolling step_*.pt files are redundant once latest.pt is safely written; removing them frees disk (crucial for 350m on Kaggle's 20 GB cap).
+        for step_pt in output_dir.glob("step_*.pt"):
+            try:
+                step_pt.unlink(missing_ok=True)
+                (output_dir / f"{step_pt.stem}_meta.json").unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
-    print(f"\n  [2/2] Full Training Resume Archive Created:")
-    print(f"        File : {resume_zip_path.resolve()}")
-    print(f"        Size : {resume_zip_size_mb:.2f} MB (Includes optimizer state for resumption)")
+    resume_zip_path = output_base / f"veyra_{args.model}_resume_checkpoint.zip"
+    resume_zip_size_mb = 0.0
+    if args.resume_zip_mode == "none":
+        print("\n  [2/2] Skipping resume zip archive (--resume-zip-mode none); raw checkpoints stay in output dir.")
+    else:
+        with zipfile.ZipFile(resume_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            if latest_pt.exists():
+                zf.write(latest_pt, arcname="checkpoints/latest.pt")
+            if args.resume_zip_mode == "full" and best_pt.exists():
+                zf.write(best_pt, arcname="checkpoints/best.pt")
+            for tf in tok_dir.glob("*"):
+                if tf.is_file():
+                    zf.write(tf, arcname=f"tokenizer/{tf.name}")
+            zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
+
+        resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
+        print(f"\n  [2/2] Training Resume Archive Created (mode={args.resume_zip_mode}):")
+        print(f"        File : {resume_zip_path.resolve()}")
+        print(f"        Size : {resume_zip_size_mb:.2f} MB (Includes optimizer state for resumption)")
 
     # 8C. Optional: Hugging Face Hub Auto-Upload
     hf_repo = args.hf_repo or os.environ.get("HF_REPO")
@@ -400,7 +426,10 @@ print(f"Generated: {output}")
     print("\n" + "=" * 70)
     print("  BASE PRETRAINING ARTIFACTS SAFELY SAVED!")
     print(f"  1. Lightweight Model : {model_zip_path.name} ({model_zip_size_mb:.2f} MB)")
-    print(f"  2. Full Checkpoint   : {resume_zip_path.name} ({resume_zip_size_mb:.2f} MB)")
+    if args.resume_zip_mode == "none":
+        print(f"  2. Resume Checkpoints: saved raw under {output_dir} (resume zip skipped)")
+    else:
+        print(f"  2. Resume Archive    : {resume_zip_path.name} ({resume_zip_size_mb:.2f} MB, mode={args.resume_zip_mode})")
     print("  Files are available in Kaggle Working Directory / Output tab.")
     print("=" * 70 + "\n")
 

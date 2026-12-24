@@ -112,6 +112,42 @@ class TestInstructionTuning(unittest.TestCase):
         ds = InstructionDataset(cleaned, self.tokenizer, max_length=128)
         self.assertEqual(len(ds), 2)
 
+    def test_sft_promotes_fp16_exported_model_to_fp32_master_weights(self) -> None:
+        from veyra.checkpoints.manager import CheckpointManager
+
+        cfg = ModelConfig(
+            model_name="test-sft-fp16",
+            vocab_size=350,
+            context_length=128,
+            hidden_size=64,
+            num_layers=1,
+            num_heads=4,
+            num_kv_heads=4,
+            ffn_size=172,
+            tie_embeddings=True,
+        )
+        base_model = VeyraLM(cfg)
+        mgr = CheckpointManager(self.temp_dir / "base")
+        exported = mgr.export_inference_model(base_model, cfg, self.temp_dir / "base" / "model.pt", precision="float16")
+        loaded, _ = CheckpointManager.load_checkpoint(exported, device="cpu")
+        loaded.half()
+        self.assertEqual(next(loaded.parameters()).dtype, torch.float16)
+
+        ds = InstructionDataset([{"prompt": "Hi", "response": "Hello!"}], self.tokenizer, max_length=128)
+        trainer = SFTTrainer(
+            model=loaded,
+            train_dataset=ds,
+            output_dir=self.temp_dir / "sft_from_fp16",
+            max_steps=1,
+            batch_size=1,
+            gradient_accumulation_steps=1,
+            device="cpu",
+            precision="float32",
+        )
+        self.assertEqual(next(trainer.model.parameters()).dtype, torch.float32)
+        res = trainer.train()
+        self.assertEqual(res["final_step"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

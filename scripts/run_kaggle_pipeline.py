@@ -95,7 +95,13 @@ def main() -> None:
         for name, p in discovered.items():
             print(f"    - {name}: {p}")
             try:
-                staged = adapter.stage_kaggle_dataset(name, f"{name}.txt")
+                src_files = (
+                    [p]
+                    if p.is_file()
+                    else (list(p.glob("*.txt")) + list(p.glob("*.jsonl")) + list(p.glob("*.csv")))
+                )
+                suffix = src_files[0].suffix if src_files else ".txt"
+                staged = adapter.stage_kaggle_dataset(name, f"{name}{suffix}")
                 raw_files.append(staged)
             except Exception as e:
                 print(f"      Could not auto-stage {name}: {e}")
@@ -406,6 +412,11 @@ print(f"Generated: {output}")
         print("=" * 70)
         from scripts.run_sft_pipeline import main as run_sft_main
         base_ckpt_to_use = output_dir / "best.pt" if (output_dir / "best.pt").exists() else output_dir / "latest.pt"
+        sft_output_dir = (
+            Path("/kaggle/working/checkpoints") / f"veyra_instruct_{args.model}"
+            if is_kaggle
+            else Path("checkpoints") / f"veyra_instruct_{args.model}"
+        )
         orig_argv = sys.argv
         sys.argv = [
             "run_sft_pipeline.py",
@@ -414,7 +425,7 @@ print(f"Generated: {output}")
             "--dataset", "all_mix",
             "--steps", str(args.sft_steps),
             "--batch-size", str(args.batch_size or 8),
-            "--output-dir", str(output_base / f"veyra_instruct_{args.model}"),
+            "--output-dir", str(sft_output_dir),
         ]
         try:
             run_sft_main()

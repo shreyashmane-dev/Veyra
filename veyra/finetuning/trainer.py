@@ -273,6 +273,7 @@ class TrainingManager:
             raise ValueError(f"Training dataset is empty: {dataset_path}")
 
         # Import order follows Unsloth guidance: import unsloth before TRL/Transformers training setup.
+        import inspect
         from unsloth import FastLanguageModel  # type: ignore
         from datasets import Dataset  # type: ignore
         from trl import SFTConfig, SFTTrainer  # type: ignore
@@ -317,6 +318,15 @@ class TrainingManager:
         train_dataset = Dataset.from_list(formatted_train)
         eval_dataset = Dataset.from_list(TrainingManager._records_to_texts(val_records, tokenizer)) if val_records else None
 
+        bf16_supported = bool(env.cuda_available and torch.cuda.is_bf16_supported())
+        use_bf16 = config.bnb_4bit_compute_dtype == "bfloat16" and bf16_supported
+        use_fp16 = env.cuda_available and (
+            config.bnb_4bit_compute_dtype == "float16"
+            or (config.bnb_4bit_compute_dtype == "bfloat16" and not bf16_supported)
+        )
+        if config.bnb_4bit_compute_dtype == "bfloat16" and env.cuda_available and not bf16_supported:
+            print("[WARN] GPU does not support bfloat16 (e.g. T4/P100); using fp16 instead.")
+
         config_kwargs: dict[str, Any] = {
             "output_dir": str(output_dir),
             "max_steps": config.max_steps,
@@ -334,8 +344,8 @@ class TrainingManager:
             "optim": config.optim,
             "lr_scheduler_type": config.lr_scheduler_type,
             "report_to": config.report_to,
-            "fp16": env.cuda_available and config.bnb_4bit_compute_dtype == "float16",
-            "bf16": config.bnb_4bit_compute_dtype == "bfloat16",
+            "fp16": use_fp16,
+            "bf16": use_bf16,
             "dataset_text_field": "text",
             "packing": config.packing,
             "gradient_checkpointing": config.gradient_checkpointing,
@@ -356,13 +366,18 @@ class TrainingManager:
             config_kwargs = filtered
         args = SFTConfig(**config_kwargs)
 
-        trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            train_dataset=train_dataset,
-            eval_dataset=eval_dataset,
-            args=args,
-        )
+        trainer_params = set(inspect.signature(SFTTrainer.__init__).parameters)
+        trainer_kwargs: dict[str, Any] = {
+            "model": model,
+            "train_dataset": train_dataset,
+            "eval_dataset": eval_dataset,
+            "args": args,
+        }
+        if "processing_class" in trainer_params:
+            trainer_kwargs["processing_class"] = tokenizer
+        else:
+            trainer_kwargs["tokenizer"] = tokenizer
+        trainer = SFTTrainer(**trainer_kwargs)
         train_result = trainer.train()
         trainer.save_model(str(output_dir))
         if hasattr(trainer, "save_state"):

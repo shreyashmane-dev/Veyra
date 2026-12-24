@@ -43,6 +43,10 @@ class TestModelConfig(unittest.TestCase):
         t_cfg = TrainingConfig.from_yaml("configs/training/pretrain_tiny.yaml")
         self.assertEqual(t_cfg.batch_size, 2)
         self.assertEqual(t_cfg.gradient_accumulation_steps, 2)
+        t350 = TrainingConfig.from_yaml("configs/training/pretrain_350m.yaml")
+        self.assertEqual(t350.model_config_path, "configs/models/veyra_350m.yaml")
+        t350k = TrainingConfig.from_yaml("configs/training/pretrain_350m_kaggle.yaml")
+        self.assertEqual(t350k.device, "cuda")
 
     def test_dataset_config_yaml(self) -> None:
         d_cfg = DatasetMixConfig.from_yaml("configs/datasets/starter_corpus.yaml")

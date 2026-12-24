@@ -92,6 +92,34 @@ class TestDatasetPipeline(unittest.TestCase):
         self.assertEqual(len(item["input_ids"]), 16)
         self.assertEqual(len(item["labels"]), 16)
 
+    def test_pipeline_clears_stale_shards(self) -> None:
+        raw_file = self.temp_dir / "sample.txt"
+        raw_file.write_text(
+            "One clean document long enough for the sharding pipeline to tokenize properly.",
+            encoding="utf-8",
+        )
+        shards_dir = self.temp_dir / "shards"
+        stale_val = shards_dir / "val" / "shard_00099.pt"
+        stale_val.parent.mkdir(parents=True, exist_ok=True)
+        stale_val.write_bytes(b"stale")
+        mix_cfg = DatasetMixConfig(
+            max_sequence_length=16,
+            train_ratio=1.0,
+            val_ratio=0.0,
+            test_ratio=0.0,
+            sources=[
+                DatasetSourceConfig(
+                    name="test_only",
+                    source_type="local",
+                    path_or_identifier=str(raw_file),
+                    file_format="txt",
+                    min_chars=10,
+                )
+            ],
+        )
+        DatasetPipeline(self.tokenizer).process_and_shard(mix_cfg, shards_dir)
+        self.assertFalse(stale_val.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

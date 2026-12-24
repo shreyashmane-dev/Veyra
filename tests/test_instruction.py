@@ -80,6 +80,38 @@ class TestInstructionTuning(unittest.TestCase):
         self.assertEqual(res["final_step"], 2)
         self.assertTrue(Path(res["checkpoint"]).exists())
 
+    def test_clean_instruction_samples_preserves_messages_and_dedups(self) -> None:
+        from scripts.run_sft_pipeline import clean_instruction_samples
+
+        raw = [
+            {
+                "messages": [
+                    {"role": "user", "content": "Explain binary search."},
+                    {"role": "assistant", "content": "It halves the sorted range each step."},
+                ],
+                "provenance": {"dataset": "openhermes"},
+            },
+            {
+                "messages": [
+                    {"role": "user", "content": "Explain binary search."},
+                    {"role": "assistant", "content": "It halves the sorted range each step."},
+                ],
+            },
+            {"messages": [{"role": "user", "content": "Missing assistant reply"}]},
+            {"prompt": "2+2?", "response": "4"},
+            {"prompt": "2+2?", "response": "4"},
+            {"prompt": "", "response": "empty prompt"},
+        ]
+        cleaned = clean_instruction_samples(raw)
+        self.assertEqual(len(cleaned), 2)
+        self.assertIn("messages", cleaned[0])
+        self.assertEqual(cleaned[0]["provenance"], {"dataset": "openhermes"})
+        self.assertEqual(cleaned[1], {"prompt": "2+2?", "response": "4"})
+
+        # Verify cleaned messages encode cleanly into InstructionDataset
+        ds = InstructionDataset(cleaned, self.tokenizer, max_length=128)
+        self.assertEqual(len(ds), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

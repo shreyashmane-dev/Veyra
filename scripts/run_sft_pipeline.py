@@ -15,6 +15,7 @@ import argparse
 from pathlib import Path
 import shutil
 import sys
+from typing import Any
 import zipfile
 import torch
 
@@ -28,6 +29,45 @@ from veyra.data.instruction import InstructionDataIngester, InstructionDataset
 from veyra.model.model import VeyraLM
 from veyra.tokenizer.bpe import VeyraTokenizer
 from veyra.training.sft import SFTTrainer
+
+
+def clean_instruction_samples(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicates and drops empty/malformed SFT records while preserving messages."""
+    seen: set[tuple[Any, ...]] = set()
+    cleaned: list[dict[str, Any]] = []
+    for item in samples:
+        if isinstance(item.get("messages"), list):
+            messages = [
+                {"role": str(m.get("role", "")).strip(), "content": str(m.get("content", "")).strip()}
+                for m in item["messages"]
+                if isinstance(m, dict)
+                and str(m.get("role", "")).strip() in {"system", "user", "assistant"}
+                and str(m.get("content", "")).strip()
+            ]
+            if not (any(m["role"] == "user" for m in messages) and any(m["role"] == "assistant" for m in messages)):
+                continue
+            key: tuple[Any, ...] = ("messages", tuple((m["role"], m["content"]) for m in messages))
+            if key in seen:
+                continue
+            seen.add(key)
+            record: dict[str, Any] = {"messages": messages}
+            if "provenance" in item:
+                record["provenance"] = item["provenance"]
+            cleaned.append(record)
+        else:
+            prompt = str(item.get("prompt", "")).strip()
+            response = str(item.get("response", "")).strip()
+            if not prompt or not response:
+                continue
+            key = ("pair", prompt, response)
+            if key in seen:
+                continue
+            seen.add(key)
+            record = {"prompt": prompt, "response": response}
+            if "provenance" in item:
+                record["provenance"] = item["provenance"]
+            cleaned.append(record)
+    return cleaned
 
 
 def main() -> None:
@@ -158,33 +198,23 @@ def main() -> None:
         ]
         samples = list(samples)
 
-    # Deduplicate and drop empty examples before tokenizing.
-    seen: set[tuple[str, str]] = set()
-    cleaned: list[dict[str, str]] = []
-    for item in samples:
-        prompt = str(item.get("prompt", "")).strip()
-        response = str(item.get("response", "")).strip()
-        if not prompt or not response:
-            continue
-        key = (prompt, response)
-        if key in seen:
-            continue
-        seen.add(key)
-        cleaned.append({"prompt": prompt, "response": response})
+    # Deduplicate and drop empty/malformed examples before tokenizing.
+    cleaned = clean_instruction_samples(samples)
 
     if len(cleaned) < 10:
         print(f"Error: only {len(cleaned)} usable instruction samples found; refusing to train.")
         sys.exit(1)
 
+    max_length = min(512, int(model.config.context_length))
     # Hold out a deterministic validation split when enough data exists.
     val_dataset = None
     eval_samples = cleaned[::10] if len(cleaned) >= 100 else []
     train_samples = [s for i, s in enumerate(cleaned) if not (len(cleaned) >= 100 and i % 10 == 0)] if eval_samples else cleaned
     if eval_samples:
-        val_dataset = InstructionDataset(eval_samples, tokenizer=tokenizer, max_length=512)
+        val_dataset = InstructionDataset(eval_samples, tokenizer=tokenizer, max_length=max_length)
         print(f"  Validation samples: {len(eval_samples):,}")
-    dataset = InstructionDataset(train_samples, tokenizer=tokenizer, max_length=512)
-    print(f"  Prepared {len(dataset):,} prompt-masked training sequences.")
+    dataset = InstructionDataset(train_samples, tokenizer=tokenizer, max_length=max_length)
+    print(f"  Prepared {len(dataset):,} prompt-masked training sequences (max_length={max_length}).")
 
     # 4. Run SFT Trainer
     precision = "float16" if torch.cuda.is_available() else "float32"
@@ -225,7 +255,7 @@ def main() -> None:
 
     output_base = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("checkpoints")
     output_base.mkdir(parents=True, exist_ok=True)
-    zip_path = output_base / "veyra_instruct_125m_model.zip"
+    zip_path = output_base / f"{output_dir.name}_model.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in release_dir.rglob("*"):
             if f.is_file():
@@ -235,7 +265,7 @@ def main() -> None:
     print("\n" + "=" * 70)
     print("  VEYRA-INSTRUCT MODEL PACKAGED FOR DOWNLOAD!")
     print(f"  File : {zip_path.resolve()} ({size_mb:.2f} MB)")
-    print("  Extract into checkpoints/veyra_instruct_125m/ or point provider config at it.")
+    print(f"  Extract into checkpoints/{output_dir.name}/ or point provider config at it.")
     print("=" * 70 + "\n")
 
 

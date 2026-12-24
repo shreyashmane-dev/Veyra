@@ -210,6 +210,8 @@ class DatasetPipeline:
         for split_name, tensor in split_chunks.items():
             split_dir = out_path / split_name
             split_dir.mkdir(exist_ok=True)
+            for stale_shard in split_dir.glob("*.pt"):
+                stale_shard.unlink(missing_ok=True)
             files: list[str] = []
             for i in range(0, len(tensor), shard_size):
                 shard_file = split_dir / f"shard_{i // shard_size:05d}.pt"

@@ -348,18 +348,28 @@ class Trainer:
                     self._log_metrics({"event": "eval", "step": self.current_step, **eval_metrics})
                     if val_loss < self.best_val_loss:
                         self.best_val_loss = val_loss
+                        best_dtype = self.precision if self.precision in {"float16", "bfloat16"} else None
+                        # Save compact weights-only best.pt (no 2.5+ GB AdamW state) to stay inside Kaggle disk caps.
                         self.checkpoint_mgr.save_checkpoint(
                             self.model,
-                            self.optimizer,
+                            None,
                             self.current_step,
                             val_loss,
                             self.model.config,
                             self.config,
                             tag="best.pt",
-                            extra={"best_val_loss": self.best_val_loss, "val_loss": val_loss},
+                            include_rng_state=False,
+                            weights_dtype=best_dtype,
+                            extra={
+                                "best_val_loss": self.best_val_loss,
+                                "val_loss": val_loss,
+                                "weights_only_best": True,
+                            },
                         )
 
             if self.config.save_interval > 0 and self.current_step % self.config.save_interval == 0:
+                keep = max(1, int(getattr(self.config, "max_to_keep", 2)))
+                periodic_tag = "latest.pt" if keep == 1 else None
                 self.checkpoint_mgr.save_checkpoint(
                     self.model,
                     self.optimizer,
@@ -367,7 +377,8 @@ class Trainer:
                     step_loss,
                     self.model.config,
                     self.config,
-                    max_to_keep=max(1, int(getattr(self.config, "max_to_keep", 2))),
+                    tag=periodic_tag,
+                    max_to_keep=keep,
                     extra={"best_val_loss": self.best_val_loss, "train_loss": step_loss},
                 )
 

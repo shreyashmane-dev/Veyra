@@ -3,12 +3,64 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 import torch
 
 from ..config.model_config import ModelConfig
 from ..config.training_config import TrainingConfig
 from ..model.model import VeyraLM
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_disk_report(target_dir: Path) -> str:
+    """Returns a concise disk usage summary for diagnosing save/ENOSPC errors."""
+    lines: list[str] = []
+    seen_roots: set[Path] = set()
+    for candidate in (target_dir, Path("/kaggle/working"), Path("/tmp"), Path.home() / ".cache"):
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        try:
+            u = shutil.disk_usage(resolved)
+            lines.append(
+                f"  disk[{resolved}]: {u.free / (1024**3):.2f} GB free / "
+                f"{u.used / (1024**3):.2f} GB used / {u.total / (1024**3):.2f} GB total"
+            )
+        except OSError:
+            pass
+
+    for scan_dir in (target_dir, Path("/kaggle/working")):
+        if not scan_dir.exists() or not scan_dir.is_dir():
+            continue
+        entries: list[tuple[int, str]] = []
+        for child in scan_dir.iterdir():
+            entries.append((_dir_size_bytes(child), child.name))
+        entries.sort(reverse=True)
+        top = [f"{name}={size / (1024**3):.2f}GB" for size, name in entries[:8] if size >= 10 * 1024**2]
+        if top:
+            lines.append(f"  sizes[{scan_dir}]: " + ", ".join(top))
+    return "\n".join(lines)
 
 
 class CheckpointManager:
@@ -47,11 +99,64 @@ class CheckpointManager:
         max_to_keep: int = 2,
         extra: dict[str, Any] | None = None,
         include_rng_state: bool = True,
+        weights_dtype: str | None = None,
     ) -> Path:
-        """Atomically saves a training checkpoint and prunes older step checkpoints."""
+        """Atomically saves a training checkpoint and prunes older step checkpoints.
+
+        Pass ``optimizer=None`` (and optionally ``weights_dtype="float16"``) for
+        compact ``best.pt`` checkpoints that avoid duplicating AdamW state.
+        """
         checkpoint_name = tag or f"step_{step:07d}.pt"
         target_path = self.checkpoint_dir / checkpoint_name
         tmp_path = self.checkpoint_dir / f".tmp_{checkpoint_name}"
+
+        # Clean up stale temp files left by any previously interrupted save.
+        for stale_tmp in self.checkpoint_dir.glob(".tmp_*.pt"):
+            if stale_tmp != tmp_path:
+                stale_tmp.unlink(missing_ok=True)
+
+        target_dtype: torch.dtype | None = None
+        if weights_dtype:
+            norm = weights_dtype.lower()
+            if norm == "float16":
+                target_dtype = torch.float16
+            elif norm == "bfloat16":
+                target_dtype = torch.bfloat16
+            elif norm == "float32":
+                target_dtype = torch.float32
+            else:
+                raise ValueError(f"Unsupported weights_dtype: {weights_dtype}")
+
+        state_dict: dict[str, Any] = {}
+        for k, v in model.state_dict().items():
+            if target_dtype is not None and torch.is_floating_point(v):
+                state_dict[k] = v.detach().to(dtype=target_dtype, device="cpu")
+            else:
+                state_dict[k] = v
+
+        # Estimate required disk space before writing so we prune stale rolling files first.
+        param_bytes = sum(t.numel() * t.element_size() for t in state_dict.values())
+        opt_bytes = (model.get_num_params() * 8) if optimizer is not None else 0
+        estimated_bytes = int((param_bytes + opt_bytes) * 1.05) + 64 * 1024 * 1024
+        if tag is None:
+            self._prune_old_step_checkpoints(max_to_keep=max(0, max_to_keep - 1))
+        try:
+            free_bytes = shutil.disk_usage(self.checkpoint_dir).free
+        except OSError:
+            free_bytes = estimated_bytes + 1
+        if free_bytes < estimated_bytes:
+            self._prune_old_step_checkpoints(max_to_keep=0)
+            try:
+                free_bytes = shutil.disk_usage(self.checkpoint_dir).free
+            except OSError:
+                pass
+        if free_bytes < estimated_bytes:
+            report = format_disk_report(self.checkpoint_dir)
+            raise RuntimeError(
+                f"Insufficient disk space to save {checkpoint_name}: "
+                f"need ~{estimated_bytes / (1024**3):.2f} GB, have {free_bytes / (1024**3):.2f} GB free.\n"
+                f"{report}"
+            )
 
         payload: dict[str, Any] = {
             "format_version": 2,
@@ -60,7 +165,7 @@ class CheckpointManager:
             "perplexity": float(torch.exp(torch.tensor(min(float(loss), 50.0))).item()),
             "model_config": model_config.to_dict(),
             "training_config": training_config.to_dict() if training_config else None,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": state_dict,
             "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -71,10 +176,27 @@ class CheckpointManager:
         if extra:
             payload.update(extra)
 
-        torch.save(payload, tmp_path)
+        try:
+            with open(tmp_path, "wb") as f:
+                torch.save(payload, f)
+                f.flush()
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            report = format_disk_report(self.checkpoint_dir)
+            raise RuntimeError(
+                f"Failed saving checkpoint {target_path} ({type(exc).__name__}: {exc}).\n{report}"
+            ) from exc
+
         if target_path.exists():
             target_path.unlink()
         tmp_path.rename(target_path)
+
+        try:
+            size_gb = target_path.stat().st_size / (1024**3)
+            free_gb = shutil.disk_usage(self.checkpoint_dir).free / (1024**3)
+            print(f"  [CKPT] Saved {target_path.name} ({size_gb:.2f} GB) | Disk free: {free_gb:.2f} GB")
+        except OSError:
+            pass
 
         meta_path = self.checkpoint_dir / f"{target_path.stem}_meta.json"
         meta = {
@@ -89,6 +211,7 @@ class CheckpointManager:
             "total_parameters": model.get_num_params(),
             "saved_at": payload["saved_at"],
             "checkpoint_file": str(target_path.name),
+            "has_optimizer_state": optimizer is not None,
         }
         if extra:
             for key in ("best_val_loss", "val_loss", "train_loss", "run_name"):
@@ -146,7 +269,16 @@ class CheckpointManager:
             "type": "inference_export",
         }
         tmp = out.parent / f".tmp_{out.name}"
-        torch.save(payload, tmp)
+        try:
+            with open(tmp, "wb") as f:
+                torch.save(payload, f)
+                f.flush()
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            report = format_disk_report(out.parent)
+            raise RuntimeError(
+                f"Failed exporting inference model {out} ({type(exc).__name__}: {exc}).\n{report}"
+            ) from exc
         if out.exists():
             out.unlink()
         tmp.rename(out)

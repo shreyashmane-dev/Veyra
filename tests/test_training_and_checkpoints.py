@@ -106,6 +106,65 @@ class TestTrainingAndCheckpoints(unittest.TestCase):
         self.assertIn("loss", eval_metrics)
         self.assertIn("perplexity", eval_metrics)
 
+    def test_best_pt_compact_and_max_to_keep_one_uses_latest(self) -> None:
+        shard_path = self.temp_dir / "shard.pt"
+        torch.save(torch.randint(0, self.config.vocab_size, (16, 17)), shard_path)
+        dataset = ShardedTokenDataset([shard_path], seq_length=16)
+
+        ckpt_dir = self.temp_dir / "ckpts_compact"
+        train_cfg = TrainingConfig(
+            run_name="test-compact",
+            output_dir=str(ckpt_dir),
+            device="cpu",
+            precision="bfloat16",
+            batch_size=4,
+            gradient_accumulation_steps=1,
+            max_steps=4,
+            eval_interval=2,
+            save_interval=2,
+            log_interval=2,
+            max_to_keep=1,
+            learning_rate=1e-3,
+            warmup_steps=1,
+        )
+        trainer = Trainer(self.model, train_cfg, dataset, dataset)
+        trainer.train()
+
+        best_pt = ckpt_dir / "best.pt"
+        latest_pt = ckpt_dir / "latest.pt"
+        self.assertTrue(best_pt.exists())
+        self.assertTrue(latest_pt.exists())
+        # max_to_keep=1 writes directly to latest.pt instead of accumulating step_*.pt.
+        self.assertEqual(list(ckpt_dir.glob("step_*.pt")), [])
+        # best.pt is compact weights-only (no optimizer state) and smaller than latest.pt.
+        best_payload = CheckpointManager._load_payload(best_pt, map_location="cpu")
+        latest_payload = CheckpointManager._load_payload(latest_pt, map_location="cpu")
+        self.assertIsNone(best_payload["optimizer_state_dict"])
+        self.assertIsNotNone(latest_payload["optimizer_state_dict"])
+        self.assertLess(best_pt.stat().st_size, latest_pt.stat().st_size)
+
+        # Resume from compact bfloat16 best.pt into fp32 Trainer works seamlessly.
+        resumed_trainer = Trainer(VeyraLM(self.config), train_cfg, dataset, dataset)
+        resumed_trainer.resume_from_checkpoint(best_pt)
+        self.assertEqual(next(resumed_trainer.model.parameters()).dtype, torch.float32)
+
+    def test_failed_save_cleans_up_tmp_file_and_reports_disk(self) -> None:
+        from unittest.mock import patch
+
+        mgr = CheckpointManager(self.temp_dir / "ckpts_fail")
+        with patch("veyra.checkpoints.manager.torch.save", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(RuntimeError) as ctx:
+                mgr.save_checkpoint(
+                    model=self.model,
+                    optimizer=None,
+                    step=1,
+                    loss=1.0,
+                    model_config=self.config,
+                    tag="best.pt",
+                )
+        self.assertIn("disk[", str(ctx.exception))
+        self.assertEqual(list((self.temp_dir / "ckpts_fail").glob(".tmp_*.pt")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

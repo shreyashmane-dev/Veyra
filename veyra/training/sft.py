@@ -303,14 +303,21 @@ class SFTTrainer:
                     print(f"--> [SFT EVAL] Step {self.current_step} | Val Loss: {metrics['val_loss']:.4f}")
                     if metrics["val_loss"] < self.best_val_loss:
                         self.best_val_loss = metrics["val_loss"]
+                        best_dtype = self.precision if self.precision in {"float16", "bfloat16"} else None
                         self.checkpoint_mgr.save_checkpoint(
                             self.model,
-                            self.optimizer,
+                            None,
                             self.current_step,
                             metrics["val_loss"],
                             self.model.config,
                             tag="best.pt",
-                            extra={"best_val_loss": self.best_val_loss, "val_loss": metrics["val_loss"]},
+                            include_rng_state=False,
+                            weights_dtype=best_dtype,
+                            extra={
+                                "best_val_loss": self.best_val_loss,
+                                "val_loss": metrics["val_loss"],
+                                "weights_only_best": True,
+                            },
                         )
 
             if self.save_interval > 0 and self.current_step % self.save_interval == 0:
@@ -320,7 +327,7 @@ class SFTTrainer:
                     self.current_step,
                     step_loss,
                     self.model.config,
-                    tag=f"instruct_step_{self.current_step:05d}.pt",
+                    tag="latest.pt",
                     extra={"best_val_loss": self.best_val_loss},
                 )
 

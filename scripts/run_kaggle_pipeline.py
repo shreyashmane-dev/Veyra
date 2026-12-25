@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from veyra.checkpoints.manager import CheckpointManager
+from veyra.checkpoints.manager import CheckpointManager, format_disk_report
 from veyra.config.dataset_config import DatasetMixConfig, DatasetSourceConfig
 from veyra.config.model_config import ModelConfig
 from veyra.config.training_config import TrainingConfig
@@ -61,6 +61,12 @@ def main() -> None:
         default="full",
         help="What to include in *_resume_checkpoint.zip: 'full' (latest+best), 'latest_only' (smaller for Kaggle 20 GB disk), or 'none'",
     )
+    parser.add_argument(
+        "--cleanup-raw",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help="Delete streamed data/raw/*.jsonl after tokenizer+sharding finish ('auto' deletes on Kaggle to save disk)",
+    )
     parser.add_argument("--max-hours", type=float, default=10.5, help="Max total wall-clock runtime in hours (including setup/streaming) before graceful checkpoint, zip, and exit (default: 10.5 for 12h Kaggle limit)")
     parser.add_argument("--run-sft", action="store_true", help="Automatically run SFT instruction tuning immediately after pretraining")
     parser.add_argument("--sft-steps", type=int, default=1500, help="Number of SFT steps if --run-sft is enabled (default: 1500)")
@@ -92,6 +98,8 @@ def main() -> None:
     output_base = Path("/kaggle/working") if is_kaggle else Path("checkpoints")
     output_dir = output_base / f"veyra_{args.model}"
     output_dir.mkdir(parents=True, exist_ok=True)
+    for stale_tmp in output_dir.glob(".tmp_*.pt"):
+        stale_tmp.unlink(missing_ok=True)
 
     # 3. Discover Kaggle input datasets
     adapter = KaggleDatasetAdapter(raw_data_dir=root_dir / "data" / "raw")
@@ -122,6 +130,7 @@ def main() -> None:
     if recipe == "auto":
         recipe = "veyra_mix" if total_raw_bytes < 100_000 else "none"
 
+    streamed_files: list[Path] = []
     if recipe != "none":
         print(f"\n  Activating dataset recipe: [{recipe}] (FineWeb-Edu, Cosmopedia, FineMath, The Stack)...")
         try:
@@ -130,9 +139,11 @@ def main() -> None:
             ingester = PretrainingDatasetIngester(raw_dir=root_dir / "data" / "raw")
             if recipe == "veyra_mix":
                 paths = ingester.build_veyra_curated_recipe(total_docs=args.num_docs)
+                streamed_files.extend(paths)
                 raw_files.extend(paths)
             else:
                 p = ingester.stream_dataset(recipe, num_documents=args.num_docs)
+                streamed_files.append(p)
                 raw_files.append(p)
         except Exception as e:
             print(f"  [WARN] Streaming failed: {e}")
@@ -142,6 +153,7 @@ def main() -> None:
                     dl_path = root_dir / "data" / "raw" / "tinystories_pretrain.txt"
                     download_file(DATASET_URLS["tinystories_sample"], dl_path, max_bytes=20 * 1024 * 1024)
                     if dl_path.exists():
+                        streamed_files.append(dl_path)
                         raw_files.append(dl_path)
                 except Exception as e2:
                     print(f"  [ERROR] Fallback download failed: {e2}")
@@ -220,6 +232,21 @@ def main() -> None:
     pipeline = DatasetPipeline(tokenizer)
     stats = pipeline.process_and_shard(mix_cfg, shards_dir)
     print(f"  Sharding complete: {stats['train_sequences']} train sequences, {stats['val_sequences']} val sequences.")
+
+    should_cleanup_raw = args.cleanup_raw == "always" or (args.cleanup_raw == "auto" and is_kaggle)
+    if should_cleanup_raw and streamed_files:
+        freed_bytes = 0
+        for sf in streamed_files:
+            if sf.exists() and sf.name != "bootstrap_corpus.txt":
+                try:
+                    freed_bytes += sf.stat().st_size
+                    sf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if freed_bytes > 0:
+            print(f"  Cleaned up streamed raw files after sharding (freed {freed_bytes / (1024**2):.1f} MB).")
+    print("\n  Disk status before training:")
+    print(format_disk_report(output_dir))
 
     # 6. Load Training Config & Model
     print(f"\n[4/5] Initializing VEYRA-LM Architecture ({args.model})...")
@@ -381,9 +408,9 @@ print(f"Generated: {output}")
 """
     (release_dir / "quickstart_inference.py").write_text(quickstart_code, encoding="utf-8")
 
-    # Create lightweight ZIP
+    # Create lightweight ZIP (ZIP_STORED avoids slow/ineffective deflate on fp16/fp32 tensors).
     model_zip_path = output_base / f"veyra_{args.model}_model.zip"
-    with zipfile.ZipFile(model_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(model_zip_path, "w", zipfile.ZIP_STORED) as zf:
         for f in release_dir.rglob("*"):
             if f.is_file():
                 zf.write(f, arcname=f.relative_to(release_dir))
@@ -407,23 +434,41 @@ print(f"Generated: {output}")
 
     resume_zip_path = output_base / f"veyra_{args.model}_resume_checkpoint.zip"
     resume_zip_size_mb = 0.0
+    resume_zip_created = False
     if args.resume_zip_mode == "none":
         print("\n  [2/2] Skipping resume zip archive (--resume-zip-mode none); raw checkpoints stay in output dir.")
     else:
-        with zipfile.ZipFile(resume_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            if latest_pt.exists():
-                zf.write(latest_pt, arcname="checkpoints/latest.pt")
-            if args.resume_zip_mode == "full" and best_pt.exists():
-                zf.write(best_pt, arcname="checkpoints/best.pt")
-            for tf in tok_dir.glob("*"):
-                if tf.is_file():
-                    zf.write(tf, arcname=f"tokenizer/{tf.name}")
-            zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
-
-        resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
-        print(f"\n  [2/2] Training Resume Archive Created (mode={args.resume_zip_mode}):")
-        print(f"        File : {resume_zip_path.resolve()}")
-        print(f"        Size : {resume_zip_size_mb:.2f} MB (Includes optimizer state for resumption)")
+        to_zip_bytes = (latest_pt.stat().st_size if latest_pt.exists() else 0) + (
+            best_pt.stat().st_size if (args.resume_zip_mode == "full" and best_pt.exists()) else 0
+        )
+        free_bytes = shutil.disk_usage(output_base).free
+        needed_bytes = to_zip_bytes + 512 * 1024 * 1024
+        if free_bytes < needed_bytes:
+            print(
+                f"\n  [2/2] [WARN] Skipping {resume_zip_path.name} to avoid disk-full "
+                f"(need ~{needed_bytes / (1024**3):.2f} GB, have {free_bytes / (1024**3):.2f} GB free)."
+            )
+            print(f"        Raw checkpoint is already safe at: {latest_pt.resolve()}")
+        else:
+            try:
+                with zipfile.ZipFile(resume_zip_path, "w", zipfile.ZIP_STORED) as zf:
+                    if latest_pt.exists():
+                        zf.write(latest_pt, arcname="checkpoints/latest.pt")
+                    if args.resume_zip_mode == "full" and best_pt.exists():
+                        zf.write(best_pt, arcname="checkpoints/best.pt")
+                    for tf in tok_dir.glob("*"):
+                        if tf.is_file():
+                            zf.write(tf, arcname=f"tokenizer/{tf.name}")
+                    zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
+                resume_zip_created = True
+                resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
+                print(f"\n  [2/2] Training Resume Archive Created (mode={args.resume_zip_mode}):")
+                print(f"        File : {resume_zip_path.resolve()}")
+                print(f"        Size : {resume_zip_size_mb:.2f} MB (Includes optimizer state for resumption)")
+            except OSError as exc:
+                resume_zip_path.unlink(missing_ok=True)
+                print(f"\n  [2/2] [WARN] Could not create {resume_zip_path.name} ({exc}).")
+                print(f"        Raw checkpoint is already safe at: {latest_pt.resolve()}")
 
     # 8C. Optional: Hugging Face Hub Auto-Upload
     hf_repo = args.hf_repo or os.environ.get("HF_REPO")
@@ -448,10 +493,10 @@ print(f"Generated: {output}")
     print("  >>> SAFE EXIT: DOWNLOAD THESE ZIP FILES NOW <<<")
     print(f"  Completed at (UTC)   : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} (elapsed {total_elapsed_h:.2f}h)")
     print(f"  1. Lightweight Model : {model_zip_path.name} ({model_zip_size_mb:.2f} MB)")
-    if args.resume_zip_mode == "none":
-        print(f"  2. Resume Checkpoints: saved raw under {output_dir} (resume zip skipped)")
-    else:
+    if resume_zip_created:
         print(f"  2. Resume Archive    : {resume_zip_path.name} ({resume_zip_size_mb:.2f} MB, mode={args.resume_zip_mode})")
+    else:
+        print(f"  2. Resume Checkpoints: saved raw under {output_dir} (resume zip skipped)")
     print("  Kaggle Output tab stores these files; download them before closing the session.")
     print("=" * 70 + "\n")
 

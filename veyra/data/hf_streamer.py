@@ -107,13 +107,14 @@ class PretrainingDatasetIngester:
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
                 collected += 1
 
-                if collected % 500 == 0:
-                    print(f"    Streamed {collected:,}/{num_documents:,} documents...", end="\r", flush=True)
+                if collected % 2500 == 0 or collected == num_documents:
+                    print(f"    Streamed {collected:,}/{num_documents:,} documents...", flush=True)
 
                 if collected >= num_documents:
                     break
 
-        print(f"\n    Completed! Saved {collected:,} clean documents to {target_path.resolve()}")
+        size_mb = target_path.stat().st_size / (1024 * 1024) if target_path.exists() else 0.0
+        print(f"    Completed! Saved {collected:,} clean documents ({size_mb:.1f} MB) to {target_path.resolve()}", flush=True)
         return target_path
 
     def build_veyra_curated_recipe(

@@ -72,6 +72,14 @@ models:
     adapter_path: adapters/veyra-adapter-0.5b
     description: Local base model with a VEYRA-Adapter produced by `veyra train qlora`.
 
+  - id: qwen2.5-1.5b-veyra-adapter
+    name: Qwen2.5 1.5B Instruct + VEYRA-Adapter
+    provider: huggingface
+    kind: chat
+    model: Qwen/Qwen2.5-1.5B-Instruct
+    adapter_path: adapters/veyra-adapter-1.5b
+    description: Local 1.5B base model with a VEYRA-Adapter produced by `veyra_qlora_1.5b.ipynb`.
+
   - id: remote-openai
     name: OpenAI-compatible remote model
     provider: openai_compatible

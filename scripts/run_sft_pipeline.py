@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from veyra.checkpoints.manager import CheckpointManager
+from veyra.checkpoints.manager import CheckpointManager, format_disk_report
 from veyra.config.model_config import ModelConfig
 from veyra.data.instruction import InstructionDataIngester, InstructionDataset
 from veyra.model.model import VeyraLM
@@ -224,6 +224,8 @@ def main() -> None:
         print(f"  Validation samples: {len(eval_samples):,}")
     dataset = InstructionDataset(train_samples, tokenizer=tokenizer, max_length=max_length)
     print(f"  Prepared {len(dataset):,} prompt-masked training sequences (max_length={max_length}).")
+    print("\n  Disk status before SFT:")
+    print(format_disk_report(Path(args.output_dir)))
 
     # 4. Run SFT Trainer
     max_time_seconds: float | None = None
@@ -275,7 +277,7 @@ def main() -> None:
     output_base = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("checkpoints")
     output_base.mkdir(parents=True, exist_ok=True)
     zip_path = output_base / f"{output_dir.name}_model.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
         for f in release_dir.rglob("*"):
             if f.is_file():
                 zf.write(f, arcname=f.relative_to(release_dir))

@@ -1,0 +1,45 @@
+# Kaggle T4 QLoRA configuration for VEYRA-Adapter on Qwen2.5-1.5B-Instruct.
+# Uses float16 compute dtype natively supported by Tesla T4 / P100 GPUs.
+# Default output_dir stays under adapters/ so `veyra adapter list/inspect/export` works directly.
+adapter_name: veyra-adapter-1.5b
+base_model: Qwen/Qwen2.5-1.5B-Instruct
+output_dir: adapters/veyra-adapter-1.5b
+method: qlora
+
+dataset_path: data/processed/sft/train.jsonl
+eval_dataset_path: data/processed/sft/val.jsonl
+dataset_manifest: data/processed/sft/manifest.json
+
+max_seq_length: 1024
+rank: 16
+alpha: 32
+dropout: 0.05
+target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_compute_dtype: float16
+bnb_4bit_use_double_quant: true
+
+max_steps: 400
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 8
+learning_rate: 0.00015
+warmup_steps: 20
+logging_steps: 10
+save_steps: 100
+eval_steps: 100
+max_grad_norm: 0.3
+optim: paged_adamw_8bit
+lr_scheduler_type: cosine
+seed: 42
+packing: false
+report_to: none
+gradient_checkpointing: true

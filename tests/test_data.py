@@ -120,6 +120,37 @@ class TestDatasetPipeline(unittest.TestCase):
         DatasetPipeline(self.tokenizer).process_and_shard(mix_cfg, shards_dir)
         self.assertFalse(stale_val.exists())
 
+    def test_shard_slices_do_not_serialize_full_storage(self) -> None:
+        import torch
+
+        raw_file = self.temp_dir / "many_docs.txt"
+        docs = [
+            f"Document {i} explains transformers, tokenization, attention mechanisms, and optimization."
+            for i in range(40)
+        ]
+        raw_file.write_text("\n\n".join(docs), encoding="utf-8")
+        shards_dir = self.temp_dir / "shards_sliced"
+        mix_cfg = DatasetMixConfig(
+            max_sequence_length=16,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            test_ratio=0.0,
+            sources=[
+                DatasetSourceConfig(
+                    name="many",
+                    source_type="local",
+                    path_or_identifier=str(raw_file),
+                    file_format="txt",
+                    min_chars=10,
+                )
+            ],
+        )
+        stats = DatasetPipeline(self.tokenizer).process_and_shard(mix_cfg, shards_dir, shard_size=2)
+        self.assertGreater(stats["num_train_shards"], 2)
+        for shard_file in (shards_dir / "train").glob("*.pt"):
+            t = torch.load(shard_file, weights_only=True)
+            self.assertEqual(t.untyped_storage().nbytes(), t.numel() * t.element_size())
+
 
 if __name__ == "__main__":
     unittest.main()

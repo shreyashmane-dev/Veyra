@@ -215,7 +215,8 @@ class DatasetPipeline:
             files: list[str] = []
             for i in range(0, len(tensor), shard_size):
                 shard_file = split_dir / f"shard_{i // shard_size:05d}.pt"
-                torch.save(tensor[i : i + shard_size], shard_file)
+                # Clone slice so torch.save writes only this shard instead of the full packed_tensors storage.
+                torch.save(tensor[i : i + shard_size].clone().contiguous(), shard_file)
                 files.append(str(shard_file))
             shard_files[split_name] = files
 

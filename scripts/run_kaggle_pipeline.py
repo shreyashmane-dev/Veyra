@@ -54,6 +54,8 @@ def main() -> None:
         help="Pretraining dataset recipe to stream, or 'none' to use only local data/raw files",
     )
     parser.add_argument("--num-docs", type=int, default=10000, help="Number of documents to stream")
+    parser.add_argument("--skip-docs", type=int, default=0, help="Skip the first N valid documents before collecting (for fresh Session 2+ continuation data)")
+    parser.add_argument("--lr", type=float, default=None, help="Optional override for peak learning rate")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt file to resume training from, 'auto', or 'none'")
     parser.add_argument(
         "--resume-zip-mode",
@@ -138,11 +140,11 @@ def main() -> None:
 
             ingester = PretrainingDatasetIngester(raw_dir=root_dir / "data" / "raw")
             if recipe == "veyra_mix":
-                paths = ingester.build_veyra_curated_recipe(total_docs=args.num_docs)
+                paths = ingester.build_veyra_curated_recipe(total_docs=args.num_docs, skip_docs=max(0, args.skip_docs))
                 streamed_files.extend(paths)
                 raw_files.extend(paths)
             else:
-                p = ingester.stream_dataset(recipe, num_documents=args.num_docs)
+                p = ingester.stream_dataset(recipe, num_documents=args.num_docs, skip_documents=max(0, args.skip_docs))
                 streamed_files.append(p)
                 raw_files.append(p)
         except Exception as e:
@@ -289,6 +291,9 @@ def main() -> None:
         train_cfg.batch_size = args.batch_size
     if args.save_interval:
         train_cfg.save_interval = args.save_interval
+    if args.lr:
+        train_cfg.learning_rate = args.lr
+        train_cfg.min_learning_rate = min(train_cfg.min_learning_rate, args.lr * 0.1)
 
     model = VeyraLM(model_cfg)
     print(f"  Model Parameters: {model.get_num_params():,}")

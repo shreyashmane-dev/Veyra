@@ -60,6 +60,7 @@ class PretrainingDatasetIngester:
         dataset_key: str,
         num_documents: int = 5000,
         output_file: str | Path | None = None,
+        skip_documents: int = 0,
     ) -> Path:
         """Streams documents from Hugging Face datasets into local JSONL for VEYRA training."""
         if dataset_key not in PRETRAINING_RECIPES:
@@ -71,7 +72,8 @@ class PretrainingDatasetIngester:
         target_path = Path(output_file) if output_file else self.raw_dir / f"{dataset_key}.jsonl"
 
         print(f"\n--> Ingesting {recipe['hf_repo']} ({recipe['description']})...")
-        print(f"    Target docs: {num_documents:,} | Output: {target_path}")
+        skip_note = f" | Skipping first: {skip_documents:,}" if skip_documents > 0 else ""
+        print(f"    Target docs: {num_documents:,}{skip_note} | Output: {target_path}")
 
         try:
             from datasets import load_dataset
@@ -91,12 +93,16 @@ class PretrainingDatasetIngester:
         ds = load_dataset(recipe["hf_repo"], **load_kwargs)
 
         text_col = recipe["text_field"]
+        skipped = 0
         collected = 0
 
         with open(target_path, "w", encoding="utf-8") as out:
             for item in ds:
                 text = item.get(text_col, "")
                 if not text or len(text.strip()) < 50:
+                    continue
+                if skipped < skip_documents:
+                    skipped += 1
                     continue
 
                 record = {
@@ -121,6 +127,7 @@ class PretrainingDatasetIngester:
         self,
         total_docs: int = 15000,
         output_dir: str | Path | None = None,
+        skip_docs: int = 0,
     ) -> list[Path]:
         """Ingests the full balanced VEYRA pretraining mix across web, textbooks, math, and code."""
         out_dir = Path(output_dir) if output_dir else self.raw_dir
@@ -129,13 +136,16 @@ class PretrainingDatasetIngester:
         print("\n" + "=" * 70)
         print("  BUILDING VEYRA PRETRAINING DATASET RECIPE")
         print("  Sources: FineWeb-Edu + Cosmopedia + FineMath + The Stack + Dolma")
+        if skip_docs > 0:
+            print(f"  Skipping first {skip_docs:,} docs proportionally for fresh continuation data")
         print("=" * 70)
 
         for key, recipe in PRETRAINING_RECIPES.items():
             count = int(total_docs * recipe["default_weight"])
+            skip = int(skip_docs * recipe["default_weight"])
             dest = out_dir / f"{key}.jsonl"
             try:
-                p = self.stream_dataset(key, num_documents=count, output_file=dest)
+                p = self.stream_dataset(key, num_documents=count, output_file=dest, skip_documents=skip)
                 saved_paths.append(p)
             except Exception as e:
                 print(f"  [WARN] Could not fetch {key}: {e}. Skipping...")

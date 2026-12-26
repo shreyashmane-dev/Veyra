@@ -65,8 +65,12 @@ class VeyraInferenceEngine(LanguageEngine):
 
     def format_prompt(self, text: str, context: list[tuple[str, str]]) -> str:
         """Formats conversational history into prompt sequence."""
-        # Use base Q&A format only if explicitly marked as a raw base model
-        is_base = getattr(self.model.config, "is_base", False) or "base" in str(getattr(self.model.config, "model_name", "")).lower()
+        # Use base Q&A format for non-instruct checkpoints so untrained special tokens
+        # (<SYSTEM>, <USER>, <ASSISTANT>) never corrupt base-model generations.
+        is_base = (
+            not getattr(self.model.config, "is_instruct", False)
+            and "instruct" not in str(getattr(self.model.config, "model_name", "")).lower()
+        )
 
         if not is_base:
             prompt_parts: list[str] = [f"<SYSTEM> {self.system_prompt}"]

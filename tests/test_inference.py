@@ -30,6 +30,7 @@ class TestInferenceEngine(unittest.TestCase):
         ])
 
     def test_format_prompt(self) -> None:
+        self.config.is_instruct = True
         engine = VeyraInferenceEngine(self.model, self.tokenizer)
         context = [("user", "Hello"), ("assistant", "Greetings")]
         prompt = engine.format_prompt("How are you?", context)
@@ -38,6 +39,16 @@ class TestInferenceEngine(unittest.TestCase):
         self.assertIn("<USER> Hello", prompt)
         self.assertIn("<ASSISTANT> Greetings", prompt)
         self.assertIn("<USER> How are you? <ASSISTANT>", prompt)
+
+    def test_format_prompt_base_model(self) -> None:
+        self.config.is_instruct = False
+        engine = VeyraInferenceEngine(self.model, self.tokenizer)
+        context = [("user", "Hello"), ("assistant", "Greetings")]
+        prompt = engine.format_prompt("How are you?", context)
+
+        self.assertNotIn("<SYSTEM>", prompt)
+        self.assertNotIn("<USER>", prompt)
+        self.assertIn("User: How are you?\nAssistant:", prompt)
 
     def test_generation_and_streaming(self) -> None:
         engine = VeyraInferenceEngine(

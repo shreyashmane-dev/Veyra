@@ -18,6 +18,14 @@ models:
     tokenizer: data/tokenizer
     description: Small custom Transformer checkpoint for local development.
 
+  - id: veyra-instruct-350m
+    name: VEYRA-Instruct 350M checkpoint
+    provider: veyra_local
+    kind: chat
+    checkpoint: checkpoints/veyra_instruct_350m/model.pt
+    tokenizer: checkpoints/veyra_instruct_350m/tokenizer
+    description: Custom VEYRA-LM 350M checkpoint fine-tuned with the in-repo SFT trainer.
+
   - id: veyra-instruct
     name: VEYRA-Instruct 125M checkpoint
     provider: veyra_local
@@ -25,6 +33,14 @@ models:
     checkpoint: checkpoints/veyra_instruct_125m/model.pt
     tokenizer: checkpoints/veyra_instruct_125m/tokenizer
     description: Custom VEYRA-LM checkpoint fine-tuned with the in-repo SFT trainer.
+
+  - id: veyra-lm-350m
+    name: VEYRA-LM 350M checkpoint
+    provider: veyra_local
+    kind: base
+    checkpoint: checkpoints/veyra_350m/model.pt
+    tokenizer: checkpoints/veyra_350m/tokenizer
+    description: Custom pretrained VEYRA-LM 350M base checkpoint (Zenth V3).
 
   - id: veyra-lm
     name: VEYRA-LM 125M checkpoint

@@ -25,7 +25,16 @@ WHITE = "\033[38;2;240;240;240m"
 PURPLE = "\033[38;2;192;132;252m"
 
 PROVIDER_CONFIG = Path("configs/providers.yaml")
-LOCAL_PRIORITY = ["veyra-instruct", "veyra-lm", "veyra-lm-tiny", "qwen2.5-0.5b-veyra-adapter", "qwen2.5-0.5b-instruct", "starter"]
+LOCAL_PRIORITY = [
+    "veyra-instruct-350m",
+    "veyra-instruct",
+    "veyra-lm-350m",
+    "veyra-lm",
+    "veyra-lm-tiny",
+    "qwen2.5-0.5b-veyra-adapter",
+    "qwen2.5-0.5b-instruct",
+    "starter",
+]
 
 
 def _config_path() -> Path:

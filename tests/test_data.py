@@ -149,7 +149,21 @@ class TestDatasetPipeline(unittest.TestCase):
         self.assertGreater(stats["num_train_shards"], 2)
         for shard_file in (shards_dir / "train").glob("*.pt"):
             t = torch.load(shard_file, weights_only=True)
+            self.assertEqual(t.dtype, torch.int32)
             self.assertEqual(t.untyped_storage().nbytes(), t.numel() * t.element_size())
+
+        ds = ShardedTokenDataset(list((shards_dir / "train").glob("*.pt")), seq_length=16)
+        sample = ds[0]
+        self.assertEqual(sample["input_ids"].dtype, torch.long)
+        self.assertEqual(sample["labels"].dtype, torch.long)
+
+    def test_smollm2_mix_and_smoltalk_registered(self) -> None:
+        from veyra.data.hf_streamer import PRETRAINING_RECIPES
+        from veyra.data.instruction import INSTRUCTION_DATASETS
+
+        self.assertIn("fineweb_edu_dedup", PRETRAINING_RECIPES)
+        self.assertIn("cosmopedia_v2", PRETRAINING_RECIPES)
+        self.assertIn("smoltalk", INSTRUCTION_DATASETS)
 
 
 if __name__ == "__main__":

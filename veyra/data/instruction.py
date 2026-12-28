@@ -11,6 +11,12 @@ from ..tokenizer.bpe import VeyraTokenizer
 
 
 INSTRUCTION_DATASETS = {
+    "smoltalk": {
+        "repo": "HuggingFaceTB/smoltalk",
+        "subset": "all",
+        "description": "SmolLM2 high-signal SFT dataset (Magpie Ultra, constraints, coding, reasoning) built specifically for small LMs.",
+        "license": "Apache-2.0 (see upstream dataset card for component licenses)",
+    },
     "openhermes": {
         "repo": "teknium/OpenHermes-2.5",
         "description": "General reasoning, coding, math, essays, and conversational instruction following.",
@@ -210,7 +216,15 @@ class InstructionDataIngester:
         samples: list[dict[str, Any]] = []
         provenance = {"source": f"hf:{repo}", "dataset": dataset_key, "license": meta["license"]}
 
-        if dataset_key == "openhermes":
+        if dataset_key == "smoltalk":
+            ds = load_dataset(repo, meta.get("subset", "all"), split="train", streaming=True)
+            for item in ds:
+                messages = self._normalize_messages(item.get("messages", []))
+                if messages:
+                    samples.append({"messages": messages, "provenance": provenance})
+                if len(samples) >= max_samples:
+                    break
+        elif dataset_key == "openhermes":
             ds = load_dataset(repo, split="train", streaming=True)
             for item in ds:
                 messages = self._normalize_messages(item.get("conversations", []))

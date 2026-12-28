@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from ..config.model_config import ModelConfig
 from .embeddings import apply_rotary_emb
+from .normalization import RMSNorm
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -44,8 +45,13 @@ class CausalSelfAttention(nn.Module):
         self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
 
+        self.attn_dropout_p = float(config.attention_dropout)
         self.attn_dropout = nn.Dropout(config.attention_dropout)
         self.resid_dropout = nn.Dropout(config.dropout)
+        self.qk_norm = bool(getattr(config, "qk_norm", False))
+        if self.qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=config.norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=config.norm_eps)
 
     def forward(
         self,
@@ -68,6 +74,11 @@ class CausalSelfAttention(nn.Module):
         k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
+        # 2b. Optional QK-Norm (stabilizes attention logits for higher LRs & faster convergence)
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
         # 3. Apply Rotary Positional Embeddings
         q = apply_rotary_emb(q, cos, sin, position_ids)
         k = apply_rotary_emb(k, cos, sin, position_ids)
@@ -84,26 +95,27 @@ class CausalSelfAttention(nn.Module):
         k = repeat_kv(k, self.num_key_value_groups)
         v = repeat_kv(v, self.num_key_value_groups)
 
-        # 6. Scaled Dot-Product Attention with causal mask
+        # 6. Fused Scaled Dot-Product Attention (FlashAttention on Ampere+, MemEfficient on T4/P100)
+        drop_p = self.attn_dropout_p if self.training else 0.0
         kv_seq_len = k.shape[2]
-        scale = 1.0 / math.sqrt(self.head_dim)
-
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-
-        # Apply causal mask (only when decoding without cache or during initial prompt processing)
-        if seq_len > 1 or past_key_value is None:
-            # Query positions: [kv_seq_len - seq_len, ..., kv_seq_len - 1]
-            # Key positions: [0, ..., kv_seq_len - 1]
+        if past_key_value is None and seq_len > 1:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, dropout_p=drop_p, is_causal=True
+            )
+        elif past_key_value is not None and seq_len == 1:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, dropout_p=drop_p, is_causal=False
+            )
+        else:
             q_idx = torch.arange(kv_seq_len - seq_len, kv_seq_len, device=x.device).unsqueeze(1)
             k_idx = torch.arange(kv_seq_len, device=x.device).unsqueeze(0)
-            causal_mask = q_idx < k_idx  # True where key is in the future
-            scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), float("-inf"))
-
-        attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).type_as(scores)
-        attn_weights = self.attn_dropout(attn_weights)
+            # Boolean mask where True = allowed to attend (PyTorch SDPA convention)
+            allow_mask = (q_idx >= k_idx).unsqueeze(0).unsqueeze(0)
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=allow_mask, dropout_p=drop_p, is_causal=False
+            )
 
         # 7. Aggregate values and project output
-        out = torch.matmul(attn_weights, v)  # [batch, num_heads, seq_len, head_dim]
         out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.num_heads * self.head_dim)
         out = self.o_proj(out)
         out = self.resid_dropout(out)

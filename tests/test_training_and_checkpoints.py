@@ -165,6 +165,45 @@ class TestTrainingAndCheckpoints(unittest.TestCase):
         self.assertIn("disk[", str(ctx.exception))
         self.assertEqual(list((self.temp_dir / "ckpts_fail").glob(".tmp_*.pt")), [])
 
+    def test_wsd_schedule_and_z_loss_training(self) -> None:
+        shard_path = self.temp_dir / "shard_wsd.pt"
+        torch.save(torch.randint(0, self.config.vocab_size, (16, 17), dtype=torch.int32), shard_path)
+        dataset = ShardedTokenDataset([shard_path], seq_length=16)
+
+        train_cfg = TrainingConfig(
+            run_name="test-wsd",
+            output_dir=str(self.temp_dir / "ckpts_wsd"),
+            device="cpu",
+            batch_size=4,
+            gradient_accumulation_steps=1,
+            max_steps=100,
+            warmup_steps=10,
+            learning_rate=1e-3,
+            min_learning_rate=1e-4,
+            lr_schedule="wsd",
+            wsd_decay_ratio=0.2,
+            z_loss_coef=1e-4,
+            eval_interval=0,
+            save_interval=0,
+            log_interval=50,
+        )
+        trainer = Trainer(self.model, train_cfg, dataset)
+        # Warmup -> stable peak plateau (steps 10..79) -> cosine decay (steps 80..100)
+        self.assertAlmostEqual(trainer.get_lr(0), 1e-4, places=7)
+        self.assertAlmostEqual(trainer.get_lr(9), 1e-3, places=7)
+        self.assertAlmostEqual(trainer.get_lr(40), 1e-3, places=7)
+        self.assertAlmostEqual(trainer.get_lr(79), 1e-3, places=7)
+        self.assertLess(trainer.get_lr(90), 1e-3)
+        self.assertGreater(trainer.get_lr(90), 1e-4)
+        self.assertAlmostEqual(trainer.get_lr(100), 1e-4, places=7)
+
+        # Short run confirms int32 shard -> long input_ids + z_loss training works cleanly.
+        train_cfg.max_steps = 3
+        train_cfg.warmup_steps = 1
+        trainer_short = Trainer(VeyraLM(self.config), train_cfg, dataset)
+        res = trainer_short.train()
+        self.assertEqual(res["final_step"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

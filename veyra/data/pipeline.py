@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import csv
 import json
 from pathlib import Path
@@ -29,7 +30,7 @@ class ShardedTokenDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        seq = self.samples[idx]
+        seq = self.samples[idx].long()
         input_ids = seq[:-1]
         labels = seq[1:]
         return {"input_ids": input_ids, "labels": labels}
@@ -160,10 +161,13 @@ class DatasetPipeline:
         random.shuffle(all_cleaned_docs)
 
         chunk_len = mix_config.max_sequence_length + 1
-        all_token_stream: list[int] = []
-        for doc, _source_name in all_cleaned_docs:
+        use_int32 = self.tokenizer.vocab_size < 2**31
+        all_token_stream: array[int] | list[int] = array("i") if use_int32 else []
+        for idx, (doc, _source_name) in enumerate(all_cleaned_docs, start=1):
             tokens = self.tokenizer.encode(doc, add_bos=True, add_eos=True)
             all_token_stream.extend(tokens)
+            if len(all_cleaned_docs) >= 20000 and idx % 25000 == 0:
+                print(f"    Tokenized {idx:,}/{len(all_cleaned_docs):,} docs ({len(all_token_stream):,} tokens)...", flush=True)
 
         total_tokens = len(all_token_stream)
         num_chunks = total_tokens // chunk_len
@@ -172,9 +176,16 @@ class DatasetPipeline:
             all_token_stream.extend([self.tokenizer.pad_token_id] * pad_needed)
             num_chunks = 1
 
-        packed_tensors = torch.tensor(
-            all_token_stream[: num_chunks * chunk_len], dtype=torch.long
-        ).view(num_chunks, chunk_len)
+        used_len = num_chunks * chunk_len
+        if isinstance(all_token_stream, array):
+            packed_tensors = (
+                torch.frombuffer(memoryview(all_token_stream), dtype=torch.int32)[:used_len]
+                .clone()
+                .view(num_chunks, chunk_len)
+            )
+        else:
+            packed_tensors = torch.tensor(all_token_stream[:used_len], dtype=torch.long).view(num_chunks, chunk_len)
+        del all_token_stream
 
         # Deterministic document-level/packed split honoring all configured ratios.
         ratios = {

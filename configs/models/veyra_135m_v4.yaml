@@ -1,0 +1,23 @@
+# VEYRA-135M V4 — Research-backed small LLM architecture.
+# Informed by MobileLLM (depth > width, embedding tying, GQA), SmolLM2-135M
+# (30 layers, 576 hidden, 9Q/3KV heads, SwiGLU 1536), and modded-nanogpt (QK-Norm).
+model_name: veyra-135m-v4
+version: 0.4.0
+vocab_size: 8192
+context_length: 1024
+hidden_size: 576
+num_layers: 30
+num_heads: 9
+num_kv_heads: 3
+ffn_size: 1536
+activation: swiglu
+normalization: rmsnorm
+norm_eps: 0.00001
+rope_theta: 10000.0
+dropout: 0.0
+attention_dropout: 0.0
+tie_embeddings: true
+initializer_range: 0.02
+precision: float16
+is_instruct: false
+qk_norm: true

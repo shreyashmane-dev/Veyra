@@ -46,6 +46,14 @@ class TrainingConfig:
     compile_model: bool = False
     max_time_seconds: float | None = None
 
+    # V4 optimization & scaling options (backward-compatible defaults)
+    lr_schedule: str = "cosine"  # "cosine" | "wsd" (Warmup-Stable-Decay)
+    wsd_decay_ratio: float = 0.2
+    z_loss_coef: float = 0.0
+    use_fused_adamw: bool = True
+    num_workers: int = 0
+    pin_memory: bool = True
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

@@ -99,6 +99,7 @@ class VeyraLM(nn.Module):
         position_ids: torch.Tensor | None = None,
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
+        z_loss_coef: float = 0.0,
     ) -> VeyraLMOutput:
         batch_size, seq_len = input_ids.shape
 
@@ -110,12 +111,21 @@ class VeyraLM(nn.Module):
         # Token embeddings
         h = self.tok_embeddings(input_ids)
 
-        # Retrieve RoPE tables
+        # Retrieve RoPE tables and infer offset position_ids when decoding with KV cache
         cos = self.rope_cos
         sin = self.rope_sin
-        if position_ids is not None:
-            # Reindex if explicit position_ids provided (e.g. KV cache generation)
-            pass
+        if position_ids is None and past_key_values is not None and past_key_values[0] is not None:
+            past_len = past_key_values[0][0].shape[2]
+            if past_len + seq_len > self.config.context_length:
+                raise ValueError(
+                    f"Total sequence length ({past_len + seq_len}) exceeds model context length "
+                    f"({self.config.context_length})"
+                )
+            position_ids = (
+                torch.arange(past_len, past_len + seq_len, device=input_ids.device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+            )
 
         # Forward through transformer blocks
         new_past_kvs = [] if use_cache else None
@@ -138,15 +148,21 @@ class VeyraLM(nn.Module):
         # Project to vocabulary logits
         logits = self.lm_head(h)
 
-        # Loss calculation
+        # Loss calculation in FP32 for numerical stability (TinyLlama / LitGPT / SmolLM best practice)
         loss = None
         if labels is not None:
-            # Flatten logits and labels for cross entropy
+            logits_fp32 = logits.float()
             loss = F.cross_entropy(
-                logits.view(-1, self.config.vocab_size),
+                logits_fp32.view(-1, self.config.vocab_size),
                 labels.view(-1),
                 ignore_index=-100,
             )
+            if z_loss_coef > 0.0:
+                flat_labels = labels.view(-1)
+                valid_mask = flat_labels != -100
+                if valid_mask.any():
+                    log_z = torch.logsumexp(logits_fp32.view(-1, self.config.vocab_size)[valid_mask], dim=-1)
+                    loss = loss + z_loss_coef * (log_z.pow(2).mean())
 
         return VeyraLMOutput(
             logits=logits,

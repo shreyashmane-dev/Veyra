@@ -29,6 +29,7 @@ class ModelConfig:
     initializer_range: float = 0.02
     precision: str = "float32"  # "float32", "bfloat16", "float16"
     is_instruct: bool = False
+    qk_norm: bool = False  # Per-head RMSNorm on Q and K (modded-nanogpt / Gemma / Qwen3)
 
     def __post_init__(self) -> None:
         if self.hidden_size % self.num_heads != 0:
@@ -69,9 +70,11 @@ class ModelConfig:
         else:
             ffn_params_per_layer = 2 * self.hidden_size * self.ffn_size
 
-        # 4. Normalization per layer (pre-attn norm + pre-ffn norm):
+        # 4. Normalization per layer (pre-attn norm + pre-ffn norm + optional QK-Norm):
         # RMSNorm has 1 scale parameter per dimension (no bias)
         norm_params_per_layer = 2 * self.hidden_size
+        if self.qk_norm:
+            norm_params_per_layer += 2 * self.head_dim
 
         layer_params = (attn_params_per_layer + ffn_params_per_layer + norm_params_per_layer) * self.num_layers
 

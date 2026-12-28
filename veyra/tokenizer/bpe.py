@@ -57,12 +57,17 @@ class VeyraTokenizer:
         self.pre_tokenize_regex = re.compile(
             r"""'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+"""
         )
+        self._special_regex = re.compile("(" + "|".join(re.escape(st) for st in self.special_tokens) + ")")
+        self._encode_cache: dict[str, list[int]] = {}
+        self._encode_cache_limit = 65536
 
     def _init_base_vocab(self) -> None:
         """Initializes special tokens and 256 raw byte representations."""
         self.token_to_id.clear()
         self.id_to_token.clear()
         self.special_token_ids.clear()
+        if hasattr(self, "_encode_cache"):
+            self._encode_cache.clear()
 
         # 1. Register special tokens
         for idx, token in enumerate(self.special_tokens):
@@ -284,23 +289,38 @@ class VeyraTokenizer:
             return ids
 
         # Handle special tokens by splitting text into special and non-special segments
-        special_pattern = "|".join(re.escape(st) for st in self.special_tokens)
-        segments = re.split(f"({special_pattern})", text)
+        special_regex = getattr(self, "_special_regex", None)
+        if special_regex is None:
+            special_regex = re.compile("(" + "|".join(re.escape(st) for st in self.special_tokens) + ")")
+            self._special_regex = special_regex
+        cache = getattr(self, "_encode_cache", None)
+        if cache is None:
+            cache = {}
+            self._encode_cache = cache
+        cache_limit = int(getattr(self, "_encode_cache_limit", 65536))
+        segments = special_regex.split(text)
 
         token_ids: list[int] = []
+        tok_to_id = self.token_to_id
+        unk_id = self.unk_token_id
         for segment in segments:
             if not segment:
                 continue
-            if segment in self.token_to_id:
-                token_ids.append(self.token_to_id[segment])
+            if segment in tok_to_id:
+                token_ids.append(tok_to_id[segment])
             else:
-                # Pre-tokenize regular text
-                words = self.pre_tokenize_regex.findall(segment)
-                for word in words:
+                # Pre-tokenize regular text with bounded word cache (bit-identical merges, 10x+ faster sharding)
+                for word in self.pre_tokenize_regex.findall(segment):
+                    cached = cache.get(word)
+                    if cached is not None:
+                        token_ids.extend(cached)
+                        continue
                     byte_tokens = [self._byte_to_str(b) for b in word.encode("utf-8")]
                     merged_tokens = self._apply_merges_to_word(byte_tokens)
-                    for t in merged_tokens:
-                        token_ids.append(self.token_to_id.get(t, self.unk_token_id))
+                    word_ids = [tok_to_id.get(t, unk_id) for t in merged_tokens]
+                    if len(cache) < cache_limit:
+                        cache[word] = word_ids
+                    token_ids.extend(word_ids)
 
         if add_bos:
             token_ids.insert(0, self.bos_token_id)
@@ -428,5 +448,7 @@ class VeyraTokenizer:
         tokenizer.special_token_ids = {
             tokenizer.token_to_id[st] for st in tokenizer.special_tokens if st in tokenizer.token_to_id
         }
+        tokenizer._special_regex = re.compile("(" + "|".join(re.escape(st) for st in tokenizer.special_tokens) + ")")
+        tokenizer._encode_cache.clear()
 
         return tokenizer

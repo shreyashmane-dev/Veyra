@@ -123,6 +123,57 @@ class TestVeyraModel(unittest.TestCase):
         )
         self.assertEqual(len(out_stopped), len(prompt) + 1)
 
+    def test_v4_qk_norm_gqa_sdpa_and_kv_cache(self) -> None:
+        v4_cfg = ModelConfig(
+            model_name="test-v4",
+            vocab_size=128,
+            context_length=32,
+            hidden_size=64,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=2,
+            ffn_size=176,
+            activation="swiglu",
+            normalization="rmsnorm",
+            tie_embeddings=True,
+            qk_norm=True,
+        )
+        # Parameter count helper matches actual instantiated params (including QK-Norm weights).
+        model = VeyraLM(v4_cfg)
+        self.assertEqual(model.get_num_params(), v4_cfg.calculate_parameter_count()["total"])
+        model.eval()
+
+        # Verify strict causality with QK-Norm + GQA + SDPA.
+        ids1 = torch.randint(0, v4_cfg.vocab_size, (1, 8))
+        ids2 = ids1.clone()
+        ids2[:, -1] = (ids2[:, -1] + 1) % v4_cfg.vocab_size
+        with torch.no_grad():
+            o1 = model(ids1).logits
+            o2 = model(ids2).logits
+        self.assertTrue(torch.allclose(o1[:, :-1, :], o2[:, :-1, :], atol=1e-5))
+        self.assertFalse(torch.allclose(o1[:, -1, :], o2[:, -1, :]))
+
+        # Verify KV-cache step-by-step decoding matches full forward logits.
+        with torch.no_grad():
+            full_logits = model(ids1).logits[:, -1, :]
+            prefill = model(ids1[:, :-1], use_cache=True)
+            step = model(ids1[:, -1:], past_key_values=prefill.past_key_values, use_cache=True)
+        self.assertTrue(torch.allclose(full_logits, step.logits[:, -1, :], atol=1e-4))
+
+    def test_z_loss_increases_loss_with_finite_grads(self) -> None:
+        model = VeyraLM(self.tiny_config)
+        input_ids = torch.randint(0, self.tiny_config.vocab_size, (2, 12))
+        labels = torch.randint(0, self.tiny_config.vocab_size, (2, 12))
+        labels[:, 0] = -100
+        loss_plain = model(input_ids, labels=labels, z_loss_coef=0.0).loss
+        loss_z = model(input_ids, labels=labels, z_loss_coef=1e-3).loss
+        self.assertGreater(loss_z.item(), loss_plain.item())
+        loss_z.backward()
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertIsNotNone(param.grad, f"Missing grad for {name}")
+                self.assertTrue(torch.isfinite(param.grad).all(), f"Non-finite grad in {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

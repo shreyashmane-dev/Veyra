@@ -14,6 +14,22 @@ PRETRAINING_RECIPES = {
         "license": "ODC-By 1.0",
         "default_weight": 0.35,
     },
+    "fineweb_edu_dedup": {
+        "hf_repo": "HuggingFaceTB/smollm-corpus",
+        "subset": "fineweb-edu-dedup",
+        "text_field": "text",
+        "description": "SmolLM2 deduplicated educational web pages (FineWeb-Edu classifier filtered).",
+        "license": "ODC-By 1.0",
+        "default_weight": 0.45,
+    },
+    "cosmopedia_v2": {
+        "hf_repo": "HuggingFaceTB/smollm-corpus",
+        "subset": "cosmopedia-v2",
+        "text_field": "text",
+        "description": "SmolLM2 enhanced synthetic textbooks, courses, and structured explanations.",
+        "license": "Apache 2.0",
+        "default_weight": 0.30,
+    },
     "cosmopedia": {
         "hf_repo": "HuggingFaceTB/cosmopedia",
         "subset": "auto_math_text",
@@ -128,21 +144,40 @@ class PretrainingDatasetIngester:
         total_docs: int = 15000,
         output_dir: str | Path | None = None,
         skip_docs: int = 0,
+        recipe_name: str = "veyra_mix",
     ) -> list[Path]:
-        """Ingests the full balanced VEYRA pretraining mix across web, textbooks, math, and code."""
+        """Ingests balanced pretraining mixes (`veyra_mix` or `smollm2_mix`)."""
         out_dir = Path(output_dir) if output_dir else self.raw_dir
         saved_paths: list[Path] = []
 
+        if recipe_name == "smollm2_mix":
+            weights = {
+                "fineweb_edu_dedup": 0.45,
+                "cosmopedia_v2": 0.30,
+                "finemath": 0.15,
+                "the_stack": 0.10,
+            }
+            banner = "Sources: SmolLM2 fineweb-edu-dedup (45%) + cosmopedia-v2 (30%) + FineMath-4plus (15%) + The Stack Python (10%)"
+        else:
+            weights = {
+                "fineweb_edu": 0.35,
+                "cosmopedia": 0.25,
+                "finemath": 0.15,
+                "the_stack": 0.15,
+                "dolma_sample": 0.10,
+            }
+            banner = "Sources: FineWeb-Edu + Cosmopedia + FineMath + The Stack + Dolma"
+
         print("\n" + "=" * 70)
-        print("  BUILDING VEYRA PRETRAINING DATASET RECIPE")
-        print("  Sources: FineWeb-Edu + Cosmopedia + FineMath + The Stack + Dolma")
+        print(f"  BUILDING VEYRA PRETRAINING DATASET RECIPE [{recipe_name}]")
+        print(f"  {banner}")
         if skip_docs > 0:
             print(f"  Skipping first {skip_docs:,} docs proportionally for fresh continuation data")
         print("=" * 70)
 
-        for key, recipe in PRETRAINING_RECIPES.items():
-            count = int(total_docs * recipe["default_weight"])
-            skip = int(skip_docs * recipe["default_weight"])
+        for key, weight in weights.items():
+            count = int(total_docs * weight)
+            skip = int(skip_docs * weight)
             dest = out_dir / f"{key}.jsonl"
             try:
                 p = self.stream_dataset(key, num_documents=count, output_file=dest, skip_documents=skip)

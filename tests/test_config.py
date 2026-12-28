@@ -29,6 +29,13 @@ class TestModelConfig(unittest.TestCase):
         # Should be between 100M and 150M
         self.assertTrue(100_000_000 <= params125 <= 150_000_000, f"Got {params125}")
 
+        m135v4 = ModelConfig.from_yaml(configs_dir / "veyra_135m_v4.yaml")
+        self.assertTrue(m135v4.qk_norm)
+        self.assertEqual(m135v4.num_layers, 30)
+        self.assertEqual(m135v4.context_length, 1024)
+        params135v4 = m135v4.calculate_parameter_count()["total"]
+        self.assertTrue(105_000_000 <= params135v4 <= 150_000_000, f"Got {params135v4}")
+
         m350 = ModelConfig.from_yaml(configs_dir / "veyra_350m.yaml")
         params350 = m350.calculate_parameter_count()["total"]
         # Should be between 300M and 400M
@@ -47,6 +54,12 @@ class TestModelConfig(unittest.TestCase):
         self.assertEqual(t350.model_config_path, "configs/models/veyra_350m.yaml")
         t350k = TrainingConfig.from_yaml("configs/training/pretrain_350m_kaggle.yaml")
         self.assertEqual(t350k.device, "cuda")
+        tv4 = TrainingConfig.from_yaml("configs/training/pretrain_135m_v4.yaml")
+        self.assertEqual(tv4.lr_schedule, "wsd")
+        tv4k = TrainingConfig.from_yaml("configs/training/pretrain_135m_v4_kaggle.yaml")
+        self.assertEqual(tv4k.device, "cuda")
+        self.assertEqual(tv4k.lr_schedule, "wsd")
+        self.assertGreater(tv4k.z_loss_coef, 0.0)
 
     def test_dataset_config_yaml(self) -> None:
         d_cfg = DatasetMixConfig.from_yaml("configs/datasets/starter_corpus.yaml")

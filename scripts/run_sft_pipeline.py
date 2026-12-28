@@ -79,9 +79,9 @@ def main() -> None:
     parser.add_argument("--tokenizer", default="data/tokenizer", help="Path to tokenizer directory")
     parser.add_argument(
         "--dataset",
-        choices=["all_mix", "openhermes", "code_alpaca", "gsm8k"],
-        default="all_mix",
-        help="Instruction dataset (all_mix combines OpenHermes + CodeAlpaca + GSM8K)",
+        choices=["smoltalk", "all_mix", "openhermes", "code_alpaca", "gsm8k"],
+        default="smoltalk",
+        help="Instruction dataset (smoltalk recommended for small LMs; all_mix combines SmolTalk + OpenHermes + CodeAlpaca + GSM8K + SciQ)",
     )
     parser.add_argument("--samples", type=int, default=6000, help="Number of instruction pairs to use")
     parser.add_argument("--steps", type=int, default=1500, help="SFT training steps")
@@ -142,45 +142,27 @@ def main() -> None:
     samples: list[dict[str, str]] = []
     try:
         if args.dataset == "all_mix":
-            print("  Ingesting All-Mix: OpenHermes + CodeAlpaca + GSM8K + SciQ...")
-            oh_count = int(args.samples * 0.30)
-            code_count = int(args.samples * 0.25)
-            math_count = int(args.samples * 0.25)
-            phys_count = int(args.samples * 0.20)
+            print("  Ingesting All-Mix: SmolTalk + OpenHermes + CodeAlpaca + GSM8K + SciQ...")
+            smol_count = int(args.samples * 0.40)
+            oh_count = int(args.samples * 0.20)
+            code_count = int(args.samples * 0.15)
+            math_count = int(args.samples * 0.15)
+            phys_count = int(args.samples * 0.10)
+            samples.extend(ingester.stream_instruction_dataset("smoltalk", max_samples=smol_count))
             samples.extend(ingester.stream_instruction_dataset("openhermes", max_samples=oh_count))
             samples.extend(ingester.stream_instruction_dataset("code_alpaca", max_samples=code_count))
             samples.extend(ingester.stream_instruction_dataset("gsm8k", max_samples=math_count))
             samples.extend(ingester.stream_instruction_dataset("sciq", max_samples=phys_count))
         else:
+            print(f"  Ingesting {args.dataset} (target {args.samples:,} samples)...")
             samples = ingester.stream_instruction_dataset(dataset_key=args.dataset, max_samples=args.samples)
 
-        # High-density foundational logic, arithmetic, and capability anchors
-        foundational_anchors = [
-            # Arithmetic & Numerical Logic
-            {"prompt": "What is 2 + 2?", "response": "2 + 2 = 4."},
-            {"prompt": "two add two", "response": "2 + 2 = 4."},
-            {"prompt": "What is 2 + 2? Explain why.", "response": "2 + 2 = 4. Adding two units to another two units results in a total of four units."},
-            {"prompt": "Calculate 15 multiplied by 4.", "response": "15 * 4 = 60."},
-            {"prompt": "What is 100 divided by 4?", "response": "100 / 4 = 25."},
-            {"prompt": "What is 7 plus 8?", "response": "7 + 8 = 15."},
-            {"prompt": "What is 50 minus 18?", "response": "50 - 18 = 32."},
-            {"prompt": "What is 2 to the power of 8?", "response": "2^8 = 256."},
-
-            # Identity & Capabilities
-            {"prompt": "Who are you?", "response": "I am VEYRA, an advanced personal neural AI assistant engineered across literature, coding, science, and mathematics."},
-            {"prompt": "What can you do?", "response": "I can assist you across multiple domains including writing essays and poetry, explaining physics and mathematics step-by-step, solving logic puzzles, and writing clean Python code."},
-            {"prompt": "What is your purpose?", "response": "My purpose is to be your private, intelligent assistant for scientific reasoning, programming, creative writing, and learning."},
-
-            # Logic & Deduction
-            {"prompt": "If all roses are flowers and all flowers need water, do roses need water?", "response": "Yes, roses need water. This follows by transitive deduction: 1) Roses are flowers, 2) All flowers need water, therefore 3) Roses need water."},
-            {"prompt": "What is the difference between deductive and inductive reasoning?", "response": "Deductive reasoning starts with general premises to reach a logically certain specific conclusion (top-down). Inductive reasoning makes generalized conclusions based on specific observations and patterns (bottom-up), which are probable but not logically guaranteed."},
-
-            # Clean Python
-            {"prompt": "Write a Python function to check if a number is prime.", "response": "```python\ndef is_prime(n: int) -> bool:\n    if n <= 1:\n        return False\n    if n <= 3:\n        return True\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n```"},
-            {"prompt": "Write a Python function to compute the factorial of n recursively.", "response": "```python\ndef factorial(n: int) -> int:\n    if n < 0:\n        raise ValueError('Factorial is not defined for negative numbers.')\n    if n in (0, 1):\n        return 1\n    return n * factorial(n - 1)\n```"},
-        ]
-        # Small set of foundational anchors, used once (never duplicated hundreds of times).
-        samples.extend(foundational_anchors)
+        # Keep SFT pure when using SmolTalk so the model learns reasoning rather than memorizing canned anchors.
+        if args.dataset == "all_mix":
+            samples.extend([
+                {"prompt": "Who are you?", "response": "I am VEYRA, a personal AI assistant trained from scratch for reasoning, coding, science, and mathematics."},
+                {"prompt": "What can you do?", "response": "I can help with writing, explanations, mathematics, logic puzzles, and Python programming."},
+            ])
     except Exception as e:
         print(f"  [WARN] Could not stream from HF ({e}). Using built-in seed examples once.")
         samples = [
@@ -214,7 +196,7 @@ def main() -> None:
         print(f"Error: only {len(cleaned)} usable instruction samples found; refusing to train.")
         sys.exit(1)
 
-    max_length = min(512, int(model.config.context_length))
+    max_length = min(1024, int(model.config.context_length))
     # Hold out a deterministic validation split when enough data exists.
     val_dataset = None
     eval_samples = cleaned[::10] if len(cleaned) >= 100 else []

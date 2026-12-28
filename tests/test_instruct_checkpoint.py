@@ -91,8 +91,12 @@ class TestInstructCheckpoint(unittest.TestCase):
         memory = MemoryDB(db_path)
         try:
             v_engine, v_desc, v_model = get_veyra_engine(memory)
-            self.assertIn("125m", v_desc.lower())
-            self.assertIn("veyra_instruct_125m", v_model.lower())
+            if Path("checkpoints/veyra_instruct_350m/model.pt").exists():
+                self.assertIn("350m", v_desc.lower())
+                self.assertIn("veyra_instruct_350m", v_model.lower())
+            else:
+                self.assertIn("125m", v_desc.lower())
+                self.assertIn("veyra_instruct_125m", v_model.lower())
 
             z_engine, z_desc, z_model = get_zonareth_engine(memory)
             self.assertIn("125m", z_desc.lower())

@@ -174,6 +174,89 @@ class TestVeyraModel(unittest.TestCase):
                 self.assertIsNotNone(param.grad, f"Missing grad for {name}")
                 self.assertTrue(torch.isfinite(param.grad).all(), f"Non-finite grad in {name}")
 
+    def test_track_a_plus_features_and_last_first_v_cleanup(self) -> None:
+        cfg = ModelConfig(
+            model_name="test-track-a-plus",
+            vocab_size=128,
+            context_length=16,
+            hidden_size=64,
+            num_layers=4,
+            num_heads=4,
+            num_kv_heads=2,
+            ffn_size=128,
+            activation="swiglu",
+            normalization="rmsnorm",
+            tie_embeddings=True,
+            qk_norm=True,
+            value_residual=True,
+            attention_gating=True,
+            unet_skip=True,
+            mtp_num_heads=2,
+            mtp_ffn_size=64,
+            mtp_loss_coef=0.3,
+            dynamic_ntk=True,
+            dynamic_ntk_max_factor=2.0,
+            mup=True,
+            mup_base_width=32,
+        )
+        model = VeyraLM(cfg)
+        self.assertEqual(model.get_num_params(), cfg.calculate_parameter_count()["total"])
+
+        # Training pass: separated losses, finite grads, last_first_v cleared.
+        model.train()
+        ids = torch.randint(0, cfg.vocab_size, (2, 12))
+        labels = torch.randint(0, cfg.vocab_size, (2, 12))
+        out = model(ids, labels=labels, z_loss_coef=1e-4)
+        self.assertIsNotNone(out.main_loss)
+        self.assertIsNotNone(out.mtp_loss)
+        self.assertGreater(out.loss.item(), out.main_loss.item())
+        self.assertIsNone(model.layers[0].self_attn.last_first_v)
+        out.loss.backward()
+        self.assertIsNone(model.layers[0].self_attn.last_first_v)
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad))
+
+        # Eval pass past context_length (dynamic NTK): KV-cache step matches full forward.
+        model.eval()
+        long_ids = torch.randint(0, cfg.vocab_size, (1, 20))
+        with torch.no_grad():
+            full = model(long_ids).logits[:, -1, :]
+            self.assertIsNone(model.layers[0].self_attn.last_first_v)
+            pre = model(long_ids[:, :-1], use_cache=True)
+            step = model(long_ids[:, -1:], past_key_values=pre.past_key_values, use_cache=True)
+            self.assertIsNone(model.layers[0].self_attn.last_first_v)
+        self.assertTrue(torch.allclose(full, step.logits[:, -1, :], atol=1e-4))
+
+    def test_moe_fixed_capacity_all_experts_in_graph(self) -> None:
+        cfg = ModelConfig(
+            model_name="test-moe",
+            vocab_size=64,
+            context_length=16,
+            hidden_size=32,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=2,
+            ffn_size=64,
+            moe_num_experts=4,
+            moe_top_k=2,
+            moe_expert_ffn_size=32,
+            moe_aux_loss_coef=0.01,
+            tie_embeddings=True,
+        )
+        model = VeyraLM(cfg)
+        self.assertEqual(model.get_num_params(), cfg.calculate_parameter_count()["total"])
+        model.train()
+        ids = torch.randint(0, cfg.vocab_size, (1, 6))
+        labels = torch.randint(0, cfg.vocab_size, (1, 6))
+        out = model(ids, labels=labels)
+        self.assertIsNotNone(out.moe_aux_loss)
+        out.loss.backward()
+        # Every expert parameter must participate in autograd (prevents DDP unused-param crash).
+        for layer in model.layers:
+            for expert in layer.mlp.experts:
+                for p in expert.parameters():
+                    self.assertIsNotNone(p.grad)
+                    self.assertTrue(torch.isfinite(p.grad).all())
+
 
 if __name__ == "__main__":
     unittest.main()

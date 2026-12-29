@@ -632,12 +632,14 @@ class Trainer:
                             if param.grad is not None:
                                 full_sq = full_sq + param.grad.reshape(-1)[:take].square().sum()
                         full_val = float(full_sq.item())
-                        step_tokens = float(global_tokens_per_step)
+                        micro_tokens = float(
+                            self.effective_batch_size * int(self.raw_model.config.context_length)
+                        )
                         if full_val > 0.0 and micro_avg > 0.0:
                             ratio = (float(accum_steps) ** 2) * micro_avg / full_val
-                            noise_tokens = max(0.0, step_tokens * (ratio - 1.0))
+                            noise_tokens = max(0.0, micro_tokens * (ratio - 1.0))
                             self.last_grad_noise_scale_tokens = noise_tokens
-                            self.last_grad_noise_ratio = noise_tokens / max(1.0, step_tokens)
+                            self.last_grad_noise_ratio = noise_tokens / max(1.0, float(global_tokens_per_step))
                         elif full_val > 0.0:
                             self.last_grad_noise_scale_tokens = 0.0
                             self.last_grad_noise_ratio = 0.0

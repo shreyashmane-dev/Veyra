@@ -204,6 +204,67 @@ class TestTrainingAndCheckpoints(unittest.TestCase):
         res = trainer_short.train()
         self.assertEqual(res["final_step"], 3)
 
+    def test_ema_mup_gns_and_fp32_latest_checkpoint(self) -> None:
+        cfg = ModelConfig(
+            model_name="test-track-a-train",
+            vocab_size=64,
+            context_length=16,
+            hidden_size=32,
+            num_layers=2,
+            num_heads=2,
+            num_kv_heads=2,
+            ffn_size=64,
+            tie_embeddings=True,
+            mup=True,
+            mup_base_width=16,
+            mtp_num_heads=1,
+            mtp_ffn_size=32,
+        )
+        shard_path = self.temp_dir / "shard_ema.pt"
+        torch.save(torch.randint(0, cfg.vocab_size, (16, 17), dtype=torch.int32), shard_path)
+        dataset = ShardedTokenDataset([shard_path], seq_length=16)
+
+        ckpt_dir = self.temp_dir / "ckpts_ema"
+        train_cfg = TrainingConfig(
+            run_name="test-ema-gns",
+            output_dir=str(ckpt_dir),
+            device="cpu",
+            precision="bfloat16",
+            batch_size=4,
+            gradient_accumulation_steps=2,
+            max_steps=4,
+            warmup_steps=1,
+            learning_rate=1e-3,
+            min_learning_rate=1e-4,
+            eval_interval=2,
+            save_interval=2,
+            log_interval=2,
+            max_to_keep=1,
+            use_ema=True,
+            ema_decay=0.9,
+            gradient_noise_scale=True,
+            gradient_noise_interval=1,
+            gradient_noise_probe_elements=10_000,
+        )
+        model = VeyraLM(cfg)
+        trainer = Trainer(model, train_cfg, dataset, dataset)
+        # muP scales hidden 2D matrices down by base_width / hidden_size or up by hidden_size / base_width.
+        mults = {g.get("lr_mult") for g in trainer.optimizer.param_groups}
+        self.assertGreater(len(mults), 1)
+        res = trainer.train()
+        self.assertEqual(res["final_step"], 4)
+        self.assertIsNotNone(trainer.last_grad_noise_scale_tokens)
+
+        # latest.pt preserves fp32 master weights even when training precision is bfloat16.
+        latest_payload = CheckpointManager._load_payload(ckpt_dir / "latest.pt", map_location="cpu")
+        self.assertEqual(latest_payload["model_state_dict"]["tok_embeddings.weight"].dtype, torch.float32)
+        self.assertIn("ema_state_dict", latest_payload)
+
+        # Clean inference export strips MTP training blocks.
+        export_model, _ = CheckpointManager.load_checkpoint(ckpt_dir / "model.pt", device="cpu")
+        self.assertEqual(export_model.config.mtp_num_heads, 0)
+        self.assertEqual(len(export_model.mtp_blocks), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

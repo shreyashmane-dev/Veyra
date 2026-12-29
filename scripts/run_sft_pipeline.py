@@ -79,9 +79,9 @@ def main() -> None:
     parser.add_argument("--tokenizer", default="data/tokenizer", help="Path to tokenizer directory")
     parser.add_argument(
         "--dataset",
-        choices=["smoltalk", "all_mix", "openhermes", "code_alpaca", "gsm8k"],
+        choices=["smoltalk", "all_mix", "openhermes", "tested_python_alpaca", "code_alpaca", "gsm8k"],
         default="smoltalk",
-        help="Instruction dataset (smoltalk recommended for small LMs; all_mix combines SmolTalk + OpenHermes + CodeAlpaca + GSM8K + SciQ)",
+        help="Instruction dataset (smoltalk recommended; all_mix combines SmolTalk + Tested-143k-Python + GSM8K + SciQ)",
     )
     parser.add_argument("--samples", type=int, default=6000, help="Number of instruction pairs to use")
     parser.add_argument("--steps", type=int, default=1500, help="SFT training steps")
@@ -142,15 +142,13 @@ def main() -> None:
     samples: list[dict[str, str]] = []
     try:
         if args.dataset == "all_mix":
-            print("  Ingesting All-Mix: SmolTalk + OpenHermes + CodeAlpaca + GSM8K + SciQ...")
-            smol_count = int(args.samples * 0.40)
-            oh_count = int(args.samples * 0.20)
-            code_count = int(args.samples * 0.15)
-            math_count = int(args.samples * 0.15)
+            print("  Ingesting All-Mix: SmolTalk + Tested-143k-Python-Alpaca + GSM8K + SciQ...")
+            smol_count = int(args.samples * 0.45)
+            code_count = int(args.samples * 0.25)
+            math_count = int(args.samples * 0.20)
             phys_count = int(args.samples * 0.10)
             samples.extend(ingester.stream_instruction_dataset("smoltalk", max_samples=smol_count))
-            samples.extend(ingester.stream_instruction_dataset("openhermes", max_samples=oh_count))
-            samples.extend(ingester.stream_instruction_dataset("code_alpaca", max_samples=code_count))
+            samples.extend(ingester.stream_instruction_dataset("tested_python_alpaca", max_samples=code_count))
             samples.extend(ingester.stream_instruction_dataset("gsm8k", max_samples=math_count))
             samples.extend(ingester.stream_instruction_dataset("sciq", max_samples=phys_count))
         else:
@@ -205,7 +203,13 @@ def main() -> None:
         val_dataset = InstructionDataset(eval_samples, tokenizer=tokenizer, max_length=max_length)
         print(f"  Validation samples: {len(eval_samples):,}")
     dataset = InstructionDataset(train_samples, tokenizer=tokenizer, max_length=max_length)
-    print(f"  Prepared {len(dataset):,} prompt-masked training sequences (max_length={max_length}).")
+    s = dataset.stats
+    print(
+        f"  Prepared {s['kept']:,} prompt-masked training sequences "
+        f"(max_length={max_length}, mean_tok={s['mean_tokens']}, "
+        f"assistant_ratio={s['assistant_token_ratio']:.1%}, "
+        f"truncated={s['truncated']:,}, skipped={s['skipped']:,})."
+    )
     print("\n  Disk status before SFT:")
     print(format_disk_report(Path(args.output_dir)))
 

@@ -159,11 +159,23 @@ class TestDatasetPipeline(unittest.TestCase):
 
     def test_smollm2_mix_and_smoltalk_registered(self) -> None:
         from veyra.data.hf_streamer import PRETRAINING_RECIPES
-        from veyra.data.instruction import INSTRUCTION_DATASETS
+        from veyra.data.instruction import INSTRUCTION_DATASETS, InstructionDataset
 
         self.assertIn("fineweb_edu_dedup", PRETRAINING_RECIPES)
         self.assertIn("cosmopedia_v2", PRETRAINING_RECIPES)
+        self.assertIn("codeparrot_clean", PRETRAINING_RECIPES)
         self.assertIn("smoltalk", INSTRUCTION_DATASETS)
+        self.assertIn("tested_python_alpaca", INSTRUCTION_DATASETS)
+
+        ds = InstructionDataset(
+            [{"prompt": "Hi", "response": "Hello there friend!"}],
+            tokenizer=self.tokenizer,
+            max_length=12,
+        )
+        stats = ds.stats
+        self.assertEqual(stats["kept"], 1)
+        self.assertEqual(stats["truncated"], 1)
+        self.assertGreater(stats["assistant_token_ratio"], 0.0)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,11 @@ INSTRUCTION_DATASETS = {
         "description": "High-quality multi-turn conversational dialogs.",
         "license": "MIT",
     },
+    "tested_python_alpaca": {
+        "repo": "Vezora/Tested-143k-Python-Alpaca",
+        "description": "143k execution-tested Python instruction-response pairs (Apache-2.0).",
+        "license": "Apache-2.0",
+    },
     "code_alpaca": {
         "repo": "sahil2801/CodeAlpaca-20k",
         "description": "Programming instructions, algorithm implementations, and code explanations.",
@@ -68,7 +73,23 @@ class InstructionDataset(Dataset):
         self.system_prompt = system_prompt
         self.encoded_items: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.skipped_samples = 0
+        self.truncated_samples = 0
+        self.total_tokens = 0
+        self.assistant_tokens = 0
         self._process_samples()
+
+    @property
+    def stats(self) -> dict[str, float | int]:
+        kept = len(self.encoded_items)
+        return {
+            "kept": kept,
+            "skipped": self.skipped_samples,
+            "truncated": self.truncated_samples,
+            "total_tokens": self.total_tokens,
+            "assistant_tokens": self.assistant_tokens,
+            "mean_tokens": round(self.total_tokens / max(1, kept), 1),
+            "assistant_token_ratio": round(self.assistant_tokens / max(1, self.total_tokens), 3),
+        }
 
     def _messages_for(self, item: dict[str, Any]) -> list[dict[str, str]]:
         if isinstance(item.get("messages"), list):
@@ -119,6 +140,7 @@ class InstructionDataset(Dataset):
             return None
 
         if len(input_ids) > self.max_length:
+            self.truncated_samples += 1
             # Preserve the assistant targets by truncating early prompt context.
             # Keep BOS at index 0.
             target_positions = [i for i, label in enumerate(labels) if label != -100]
@@ -151,6 +173,10 @@ class InstructionDataset(Dataset):
                 self.skipped_samples += 1
                 continue
             input_ids, labels = encoded
+            n_valid = sum(1 for x in labels if x != -100)
+            n_real = sum(1 for x in input_ids if x != self.tokenizer.pad_token_id)
+            self.total_tokens += n_real
+            self.assistant_tokens += n_valid
             self.encoded_items.append(
                 (
                     torch.tensor(input_ids, dtype=torch.long),
@@ -245,7 +271,7 @@ class InstructionDataIngester:
                     samples.append({"messages": messages, "provenance": provenance})
                 if len(samples) >= max_samples:
                     break
-        elif dataset_key == "code_alpaca":
+        elif dataset_key in {"code_alpaca", "tested_python_alpaca"}:
             ds = load_dataset(repo, split="train", streaming=True)
             for item in ds:
                 instruction = str(item.get("instruction", "")).strip()

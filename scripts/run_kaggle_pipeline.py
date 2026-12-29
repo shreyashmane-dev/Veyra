@@ -103,6 +103,7 @@ def main() -> None:
             "cosmopedia",
             "cosmopedia_v2",
             "finemath",
+            "codeparrot_clean",
             "the_stack",
             "none",
             "auto",

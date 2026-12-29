@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Repeatable side-by-side evaluator for local VEYRA-LM / VEYRA-Instruct checkpoints.
 
-Measures exact held-out cross-entropy loss & perplexity over a fixed probe corpus
-plus deterministic greedy (temperature=0.0) responses to unscripted prompts.
+Measures:
+  1. Exact held-out cross-entropy loss & perplexity across 5 domains.
+  2. Deterministic greedy (temp=0.0) factual, arithmetic, and logic exact-match.
+  3. Isolated Python `pass@1` execution tests (subprocess with -I and 2s timeout).
 
 Usage:
     python scripts/eval_checkpoint.py checkpoints/veyra_350m checkpoints/veyra_135m_v4
@@ -14,6 +16,8 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
+import subprocess
 import sys
 import time
 from typing import Any
@@ -71,13 +75,83 @@ HELD_OUT_PASSAGES = [
     ),
 ]
 
-PROBE_PROMPTS = [
-    "What causes seasons on Earth?",
-    "Solve for x: 4x + 8 = 24. Show each step.",
-    "Write a Python function that returns the sum of even numbers in a list.",
-    "Explain the difference between RAM and storage in two sentences.",
-    "If all cats are mammals and all mammals breathe air, do cats breathe air?",
+QA_CHECKS: list[dict[str, Any]] = [
+    {"category": "math", "prompt": "What is 15 + 27? Reply with the number.", "pattern": r"\b42\b"},
+    {"category": "math", "prompt": "What is 12 multiplied by 4? Reply with the number.", "pattern": r"\b48\b"},
+    {"category": "math", "prompt": "What is 100 minus 37? Reply with the number.", "pattern": r"\b63\b"},
+    {"category": "math", "prompt": "Solve for x: 4x + 8 = 24. What is x?", "pattern": r"(?:\bx\s*=\s*4\b|\b4\b)"},
+    {"category": "logic", "prompt": "If all cats are mammals and all mammals breathe air, do cats breathe air? Answer yes or no.", "pattern": r"^\s*yes\b|\byes,\s"},
+    {"category": "logic", "prompt": "If every square is a rectangle and every rectangle has four sides, does every square have four sides? Answer yes or no.", "pattern": r"^\s*yes\b|\byes,\s"},
+    {"category": "fact", "prompt": "What is the capital of France?", "pattern": r"\bparis\b"},
+    {"category": "fact", "prompt": "What is the largest planet in our solar system?", "pattern": r"\bjupiter\b"},
+    {"category": "fact", "prompt": "At what temperature in Celsius does pure water boil at sea level?", "pattern": r"\b100\b"},
 ]
+
+CODE_TASKS: list[dict[str, Any]] = [
+    {
+        "name": "sum_even",
+        "prompt": "Write a Python function `def sum_even(nums):` that returns the sum of all even numbers in `nums`.",
+        "tests": (
+            "assert sum_even([1, 2, 3, 4, 6]) == 12\n"
+            "assert sum_even([1, 3, 5]) == 0\n"
+            "assert sum_even([]) == 0\n"
+        ),
+    },
+    {
+        "name": "is_prime",
+        "prompt": "Write a Python function `def is_prime(n):` that returns True if integer n is prime and False otherwise.",
+        "tests": (
+            "assert is_prime(2) is True\n"
+            "assert is_prime(17) is True\n"
+            "assert is_prime(1) is False\n"
+            "assert is_prime(9) is False\n"
+        ),
+    },
+    {
+        "name": "reverse_string",
+        "prompt": "Write a Python function `def reverse_string(s):` that returns string s reversed.",
+        "tests": (
+            "assert reverse_string('abc') == 'cba'\n"
+            "assert reverse_string('') == ''\n"
+            "assert reverse_string('veyra') == 'aryev'\n"
+        ),
+    },
+]
+
+
+def extract_python_code(reply: str, func_name: str) -> str | None:
+    """Extracts the first Python fenced block or def block matching func_name."""
+    fenced = re.findall(r"```(?:python)?\s*\n(.*?)```", reply, flags=re.DOTALL | re.IGNORECASE)
+    for block in fenced:
+        if f"def {func_name}" in block:
+            return block.strip()
+    if fenced:
+        return fenced[0].strip()
+    idx = reply.find(f"def {func_name}")
+    if idx != -1:
+        return reply[idx:].strip()
+    return None
+
+
+def run_code_task(reply: str, func_name: str, tests: str) -> bool:
+    """Runs unit assertions in an isolated subprocess with a strict 2s timeout."""
+    code = extract_python_code(reply, func_name)
+    if not code or f"def {func_name}" not in code:
+        return False
+    # Reject obviously unsafe imports in generated snippets.
+    if re.search(r"\b(os|sys|subprocess|socket|shutil|pathlib|open|eval|exec|__import__)\b", code):
+        return False
+    script = f"{code}\n\n{tests}\n"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 @torch.no_grad()
@@ -121,7 +195,10 @@ def evaluate_dir(ckpt_dir: Path, max_new_tokens: int, device: str, skip_gen: boo
     tokenizer = VeyraTokenizer.load(tok_dir)
     ppl_stats = compute_probe_perplexity(model, tokenizer, torch.device(device))
 
-    generations: list[dict[str, str]] = []
+    qa_results: list[dict[str, Any]] = []
+    code_results: list[dict[str, Any]] = []
+    qa_passed = 0
+    code_passed = 0
     if not skip_gen:
         engine = VeyraInferenceEngine(
             model=model,
@@ -131,9 +208,16 @@ def evaluate_dir(ckpt_dir: Path, max_new_tokens: int, device: str, skip_gen: boo
             repetition_penalty=1.1,
             max_new_tokens=max_new_tokens,
         )
-        for prompt in PROBE_PROMPTS:
-            reply = engine.generate(prompt, context=[], max_new_tokens=max_new_tokens, temperature=0.0)
-            generations.append({"prompt": prompt, "reply": reply.strip()})
+        for check in QA_CHECKS:
+            reply = engine.generate(check["prompt"], context=[], max_new_tokens=max_new_tokens, temperature=0.0).strip()
+            passed = bool(re.search(check["pattern"], reply, flags=re.IGNORECASE))
+            qa_passed += int(passed)
+            qa_results.append({**check, "reply": reply, "passed": passed})
+        for task in CODE_TASKS:
+            reply = engine.generate(task["prompt"], context=[], max_new_tokens=max(max_new_tokens, 96), temperature=0.0).strip()
+            passed = run_code_task(reply, task["name"], task["tests"])
+            code_passed += int(passed)
+            code_results.append({"name": task["name"], "prompt": task["prompt"], "reply": reply, "passed": passed})
 
     elapsed = time.perf_counter() - t0
     return {
@@ -144,7 +228,12 @@ def evaluate_dir(ckpt_dir: Path, max_new_tokens: int, device: str, skip_gen: boo
         "context_length": int(model.config.context_length),
         "elapsed_s": round(elapsed, 2),
         **ppl_stats,
-        "generations": generations,
+        "qa_passed": qa_passed,
+        "qa_total": len(QA_CHECKS),
+        "code_passed": code_passed,
+        "code_total": len(CODE_TASKS),
+        "qa_results": qa_results,
+        "code_results": code_results,
     }
 
 
@@ -152,25 +241,33 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate local VEYRA checkpoints side by side")
     parser.add_argument("dirs", nargs="+", help="Checkpoint directories containing model.pt and tokenizer/")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--skip-gen", action="store_true")
     parser.add_argument("--output", default=None, help="Optional path to save full JSON report")
     args = parser.parse_args()
 
     results = [evaluate_dir(Path(d), args.max_new_tokens, args.device, args.skip_gen) for d in args.dirs]
 
-    print("\n=== VEYRA HELD-OUT PROBE COMPARISON ===")
-    print(f"{'Checkpoint':<28} {'Params':>11} {'Loss':>7} {'PPL':>7}  Domains (PPL)")
+    print("\n=== VEYRA OBJECTIVE BENCHMARK ===")
+    print(f"{'Checkpoint':<24} {'Params':>11} {'Loss':>7} {'PPL':>7} {'QA':>7} {'Code':>7}  Domains (PPL)")
     for r in results:
         dom = " ".join(f"{k}={v}" for k, v in r["domain_ppl"].items())
-        print(f"{Path(r['checkpoint']).name:<28} {r['params']:>11,} {r['probe_loss']:>7.4f} {r['probe_ppl']:>7.2f}  {dom}")
+        qa_str = f"{r['qa_passed']}/{r['qa_total']}" if not args.skip_gen else "skip"
+        code_str = f"{r['code_passed']}/{r['code_total']}" if not args.skip_gen else "skip"
+        print(f"{Path(r['checkpoint']).name:<24} {r['params']:>11,} {r['probe_loss']:>7.4f} {r['probe_ppl']:>7.2f} {qa_str:>7} {code_str:>7}  {dom}")
 
     if not args.skip_gen:
-        for i, prompt in enumerate(PROBE_PROMPTS):
-            print(f"\n--- Prompt {i + 1}: {prompt} ---")
-            for r in results:
-                snippet = r["generations"][i]["reply"].replace("\n", " \\n ")[:220]
-                print(f"  [{Path(r['checkpoint']).name}] {snippet}")
+        print("\n=== CODE PASS@1 DETAILS ===")
+        for r in results:
+            name = Path(r["checkpoint"]).name
+            statuses = ", ".join(f"{c['name']}={'PASS' if c['passed'] else 'FAIL'}" for c in r["code_results"])
+            print(f"  [{name}] {statuses}")
+
+        print("\n=== QA EXACT-MATCH DETAILS ===")
+        for r in results:
+            name = Path(r["checkpoint"]).name
+            statuses = ", ".join(f"{q['category']}={'OK' if q['passed'] else 'X'}" for q in r["qa_results"])
+            print(f"  [{name}] {statuses}")
 
     if args.output:
         out_path = Path(args.output)

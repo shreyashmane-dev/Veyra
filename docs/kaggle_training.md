@@ -63,8 +63,10 @@ Pretraining (streams from Hugging Face datasets; requires Internet and the
 
 Useful flags:
 
-- `--model tiny|125m|350m`
-- `--recipe veyra_mix|fineweb_edu|cosmopedia|finemath|the_stack|none|auto`
+- `--model tiny|125m|135m_v4|350m|track_a|track_a_max|track_a_moe`
+- `--recipe veyra_mix|smollm2_mix|fineweb_edu|cosmopedia|finemath|the_stack|none|auto`
+- `--resume-zip-mode full|latest_only|none` (full includes latest + best; `none`
+  skips the resume archive while keeping raw checkpoints)
 - `--num-docs N` documents to stream per recipe
 - `--resume auto` or a checkpoint path to continue training
 - `--run-sft` chains `scripts/run_sft_pipeline.py` after pretraining
@@ -80,10 +82,14 @@ the runner exits with an error instead of fabricating synthetic data.
 The pretraining runner writes to `/kaggle/working/` (or `checkpoints/` locally):
 
 - `veyra_125m_release/` — clean inference weights (`model.pt`), tokenizer,
-  `model_config.yaml`, and `quickstart_inference.py`.
-- `veyra_125m_model.zip` — zipped release directory for download.
+  `model_config.yaml`, and `quickstart_inference.py`. Created temporarily and
+  removed after zipping unless `--hf-repo` upload is requested (saves disk).
+  Training-only MTP blocks are stripped from `model.pt`.
+- `veyra_125m_model.zip` — zipped release package for download.
 - `veyra_125m_resume_checkpoint.zip` — latest/best checkpoint plus tokenizer
-  and model config for resuming training.
+  and model config for resuming training. After the zip is written, raw
+  `latest.pt` is removed when it is no longer needed (kept only if SFT will use
+  it as a fallback base because no `best.pt` exists).
 - `veyra_125m/` — training directory with `metrics.jsonl`, `manifest.json`,
   rolling checkpoints, `latest.pt`/`best.pt`.
 

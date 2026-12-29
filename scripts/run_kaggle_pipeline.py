@@ -41,7 +41,7 @@ from veyra.tokenizer.bpe import VeyraTokenizer
 from veyra.training.trainer import Trainer
 
 
-ALL_MODEL_SIZES = ("tiny", "125m", "135m_v4", "350m")
+ALL_MODEL_SIZES = ("tiny", "125m", "135m_v4", "350m", "track_a", "track_a_max", "track_a_moe")
 
 
 def _discover_resume_checkpoint(args: argparse.Namespace, output_dir: Path, is_kaggle: bool) -> str | None:
@@ -247,7 +247,10 @@ def main() -> None:
                 total_raw_bytes = sum(f.stat().st_size for f in raw_files if f.exists())
                 recipe = args.recipe
                 if recipe == "auto":
-                    default_auto = "smollm2_mix" if args.model == "135m_v4" else "veyra_mix"
+                    if args.model in {"135m_v4", "track_a", "track_a_max", "track_a_moe"}:
+                        default_auto = "smollm2_mix"
+                    else:
+                        default_auto = "veyra_mix"
                     recipe = default_auto if total_raw_bytes < 100_000 else "none"
 
                 streamed_files: list[Path] = []
@@ -523,6 +526,7 @@ def main() -> None:
                 mgr.export_inference_model(model, model_cfg, release_dir / "model.pt", precision=train_cfg.precision)
 
             model_cfg.to_yaml(release_dir / "model_config.yaml")
+            release_model_config_yaml = (release_dir / "model_config.yaml").read_text(encoding="utf-8")
 
             quickstart_code = """# Quickstart Inference for VEYRA-LM
 from pathlib import Path
@@ -559,6 +563,11 @@ print(f"Generated: {output}")
 
             latest_pt = output_dir / "latest.pt"
             best_pt = output_dir / "best.pt"
+            hf_repo = args.hf_repo or os.environ.get("HF_REPO")
+            hf_token = args.hf_token or os.environ.get("HF_TOKEN")
+            if not hf_repo:
+                # The release dir duplicates model.pt already stored in the model zip.
+                shutil.rmtree(release_dir, ignore_errors=True)
             if latest_pt.exists():
                 for step_pt in output_dir.glob("step_*.pt"):
                     try:
@@ -594,19 +603,33 @@ print(f"Generated: {output}")
                             for tf in tok_dir.glob("*"):
                                 if tf.is_file():
                                     zf.write(tf, arcname=f"tokenizer/{tf.name}")
-                            zf.write(release_dir / "model_config.yaml", arcname="model_config.yaml")
+                            zf.writestr("model_config.yaml", release_model_config_yaml)
                         resume_zip_created = True
                         resume_zip_size_mb = resume_zip_path.stat().st_size / (1024 * 1024)
                         print(f"\n  [2/2] Training Resume Archive Created (mode={args.resume_zip_mode}):")
                         print(f"        File : {resume_zip_path.resolve()}")
                         print(f"        Size : {resume_zip_size_mb:.2f} MB (Includes optimizer state for resumption)")
+                        # Free disk on tight Kaggle volumes: the resume zip already
+                        # contains latest.pt. Keep raw latest.pt only when SFT needs
+                        # it as the fallback base because no compact best.pt exists.
+                        need_raw_latest = bool(args.run_sft and not best_pt.exists())
+                        if latest_pt.exists() and not need_raw_latest:
+                            try:
+                                freed = latest_pt.stat().st_size
+                                latest_pt.unlink(missing_ok=True)
+                                (output_dir / "latest_meta.json").unlink(missing_ok=True)
+                                kept_note = "best.pt kept for SFT" if best_pt.exists() else "best.pt not present"
+                                print(
+                                    f"        Freed {freed / (1024**3):.2f} GB by removing raw latest.pt "
+                                    f"(already inside resume zip; {kept_note})."
+                                )
+                            except OSError:
+                                pass
                     except OSError as exc:
                         resume_zip_path.unlink(missing_ok=True)
                         print(f"\n  [2/2] [WARN] Could not create {resume_zip_path.name} ({exc}).")
                         print(f"        Raw checkpoint is already safe at: {latest_pt.resolve()}")
 
-            hf_repo = args.hf_repo or os.environ.get("HF_REPO")
-            hf_token = args.hf_token or os.environ.get("HF_TOKEN")
             if hf_repo:
                 print(f"\n  [CLOUD BACKUP] Pushing to Hugging Face Hub: {hf_repo}...")
                 try:
@@ -614,6 +637,17 @@ print(f"Generated: {output}")
 
                     api = HfApi(token=hf_token)
                     api.create_repo(repo_id=hf_repo, exist_ok=True, private=True)
+                    if not release_dir.exists():
+                        # Release dir was cleaned up to save disk; rebuild a minimal upload folder from the export.
+                        release_dir.mkdir(parents=True, exist_ok=True)
+                        release_tok_dir = release_dir / "tokenizer"
+                        release_tok_dir.mkdir(parents=True, exist_ok=True)
+                        for tf in tok_dir.glob("*"):
+                            if tf.is_file():
+                                shutil.copy2(tf, release_tok_dir / tf.name)
+                        if clean_model_pt.exists():
+                            shutil.copy2(clean_model_pt, release_dir / "model.pt")
+                        model_cfg.to_yaml(release_dir / "model_config.yaml")
                     api.upload_folder(
                         folder_path=str(release_dir),
                         repo_id=hf_repo,

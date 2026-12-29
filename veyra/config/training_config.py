@@ -54,6 +54,16 @@ class TrainingConfig:
     num_workers: int = 0
     pin_memory: bool = True
 
+    # Track A+++ trainer options (backward-compatible defaults)
+    # Exponential moving average of model weights for eval/best/export.
+    use_ema: bool = False
+    ema_decay: float = 0.999
+    # Gradient noise scale estimation (McCandlish et al. 2018): logs an
+    # approximate noise scale in tokens and its ratio to the global step batch.
+    gradient_noise_scale: bool = False
+    gradient_noise_interval: int = 10
+    gradient_noise_probe_elements: int = 1_000_000
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

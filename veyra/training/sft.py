@@ -251,7 +251,8 @@ class SFTTrainer:
                         self.scaler.scale(scaled).backward()
                     else:
                         scaled.backward()
-                    step_loss += float(loss.item()) / self.gradient_accumulation_steps
+                    log_loss = output.main_loss if getattr(output, "main_loss", None) is not None else loss
+                    step_loss += float(log_loss.detach().item()) / self.gradient_accumulation_steps
                     usable_microsteps += 1
 
                 if usable_microsteps == 0:

@@ -1,0 +1,67 @@
+# VEYRA Track A — Advanced small Transformer (research-backed from scratch).
+#
+# Design cues from open research on powerful small LLMs:
+#   - SmolLM2-135M / Qwen2.5-0.5B: depth > width, GQA, SwiGLU, RMSNorm, RoPE,
+#     weight tying, QK-Norm, gated attention.
+#   - Gemma 2: logit soft-capping for training stability at higher LR.
+#   - ResFormer: value residuals from the first layer.
+#   - DeepSeek-V3: sequential shifted MTP blocks using the shared LM head.
+#   - μP (Tensor Programs V): width-aware init + hidden LR scaling.
+#   - modded-nanogpt: residual init scaling, U-Net skips, z-loss, WSD schedule.
+
+model_name: veyra-track-a
+version: "1.3.0-track-a"
+vocab_size: 8192
+context_length: 1024
+hidden_size: 576
+num_layers: 30
+num_heads: 9
+num_kv_heads: 3        # Grouped-Query Attention (3 KV heads, 3x repeat for Q)
+ffn_size: 1536         # SwiGLU intermediate ~ 8/3 * hidden
+activation: swiglu
+normalization: rmsnorm
+norm_eps: 0.00001
+rope_theta: 10000.0
+dropout: 0.0
+attention_dropout: 0.0
+tie_embeddings: true
+initializer_range: 0.02
+precision: float16
+is_instruct: false
+qk_norm: true
+
+# --- Track A advanced options ---
+# Runtime dynamic-NTK RoPE: exact base RoPE up to context_length (1024);
+# longer inputs dynamically scale theta up to context_length * max_factor.
+rope_scaling: null
+rope_scaling_factor: 1.0
+dynamic_ntk: true
+dynamic_ntk_max_factor: 4.0
+# Parallel attention+MLP block (Gemma/PaLM style).
+parallel_block: false
+# Logit soft-cap (Gemma 2) clamps logits to ~[-cap, +cap].
+logit_soft_cap: 30.0
+# Activation checkpointing trades compute for GPU memory on long context.
+gradient_checkpointing: false
+# Sequential shifted Multi-Token Prediction blocks (DeepSeek-V3 style),
+# sharing the main LM head and using a compact FFN width to avoid bloat.
+mtp_num_heads: 2
+mtp_ffn_size: 768
+mtp_loss_coef: 0.3
+# Sliding-window local attention: null = full causal attention.
+sliding_window: null
+# Gemma-style embedding scaling (embeddings * sqrt(hidden_size)).
+embed_scale: true
+# Per-channel LayerScale: disabled (residual_scale already stabilizes depth).
+layer_scale_init: null
+# U-Net style skip connections between symmetric early/late layers.
+unet_skip: true
+# Value residual (ResFormer) + gated attention output (Qwen3-style).
+value_residual: true
+attention_gating: true
+# μP width-aware init and optimizer LR scaling (base width 256).
+mup: true
+mup_base_width: 256
+# Mixture-of-Experts: 0 = dense SwiGLU FFN.
+moe_num_experts: 0
+moe_top_k: 1

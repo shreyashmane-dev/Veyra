@@ -92,9 +92,11 @@ class GenerationEngine:
         if not prompt_ids:
             return generated
 
-        # Truncate prompt from left if it exceeds context length
-        if len(prompt_ids) >= self.model.config.context_length:
-            prompt_ids = prompt_ids[-(self.model.config.context_length - 1) :]
+        max_context = int(getattr(self.model, "max_position_embeddings", self.model.config.context_length))
+
+        # Truncate prompt from left if it exceeds the model's supported context
+        if len(prompt_ids) >= max_context:
+            prompt_ids = prompt_ids[-(max_context - 1) :]
             generated = list(prompt_ids)
 
         # 1. Prefill step: process initial prompt sequence
@@ -122,7 +124,7 @@ class GenerationEngine:
         # 2. Fast autoregressive decoding using cached Key-Value states
         for step in range(1, max_new_tokens):
             pos = len(prompt_ids) + step - 1
-            if pos >= self.model.config.context_length:
+            if pos >= max_context:
                 break
 
             if past_key_values is not None:
@@ -138,7 +140,7 @@ class GenerationEngine:
                 past_key_values = output.past_key_values
             else:
                 # Fallback if caching is disabled
-                curr_input = generated[-self.model.config.context_length :]
+                curr_input = generated[-max_context:]
                 input_tensor = torch.tensor([curr_input], dtype=torch.long, device=self.device)
                 output = self.model(input_tensor)
 

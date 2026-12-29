@@ -8,6 +8,8 @@ def precompute_rope_frequencies(
     dim: int,
     max_seq_len: int,
     theta: float = 10000.0,
+    scaling_factor: float = 1.0,
+    rope_scaling: str | None = None,
     device: torch.device | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Precomputes cosine and sine frequency matrices for Rotary Positional Embeddings (RoPE).
@@ -16,6 +18,12 @@ def precompute_rope_frequencies(
         dim: Head dimension (must be even).
         max_seq_len: Maximum context window length.
         theta: Base frequency scaling factor (default 10000.0).
+        scaling_factor: Context-extension factor (>1 stretches effective context).
+        rope_scaling: None | "linear" | "ntk".
+            - "linear": divides frequencies by ``scaling_factor`` (Llama-3 style).
+            - "ntk": NTK-aware scaling (YaRN / Qwen style) that scales the base
+              frequency by ``scaling_factor ** (dim / (dim - 2))`` so low
+              frequencies stretch while high frequencies stay accurate.
         device: Target torch device.
 
     Returns:
@@ -24,9 +32,21 @@ def precompute_rope_frequencies(
     """
     if dim % 2 != 0:
         raise ValueError(f"RoPE dimension must be even, got {dim}")
+    if scaling_factor <= 0:
+        raise ValueError(f"rope_scaling_factor must be > 0, got {scaling_factor}")
 
-    # theta_i = 1.0 / (theta ** (2i / dim))
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
+    # Track A+: NTK-aware base scaling (adjusts theta before computing freqs).
+    effective_theta = theta
+    if rope_scaling == "ntk" and scaling_factor > 1.0 and dim > 2:
+        effective_theta = theta * (scaling_factor ** (dim / (dim - 2)))
+
+    # Base frequencies: theta_i = 1.0 / (theta ** (2i / dim))
+    freqs = 1.0 / (effective_theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
+
+    # Track A: linear RoPE context extension (Llama-3 style).
+    if rope_scaling == "linear" and scaling_factor > 1.0:
+        freqs = freqs / scaling_factor
+
     positions = torch.arange(max_seq_len, dtype=torch.float32, device=device)
     # Outer product -> [max_seq_len, dim // 2]
     angles = torch.outer(positions, freqs)

@@ -1,0 +1,92 @@
+# VEYRA Track A pretraining dataset mix.
+#
+# Small-but-powerful pretraining recipe. Licensed/open sources only.
+# - Local: data/raw/bootstrap_corpus.txt (in-repo, always available)
+# - External (attach via Kaggle "Add Data" or place under data/raw/):
+#     FineWeb-Edu, Cosmopedia, FineMath, The Stack, Dolma, Stack Exchange,
+#     Wikipedia, OpenWebText2, ArXiv, Gutenberg, CodeParrot, etc.
+#
+# Before training: download/verify each source, audit licenses, clean &
+# deduplicate, then run `python -m veyra.cli.main dataset process
+# --config configs/datasets/veyra_track_a_mix.yaml --output data/shards`.
+#
+# Do not commit datasets or checkpoints to Git.
+
+version: 0.1.0-track-a
+tokenizer_path: data/tokenizer
+max_sequence_length: 1024
+train_ratio: 0.95
+val_ratio: 0.05
+test_ratio: 0.0
+sources:
+  - name: bootstrap_corpus
+    source_type: local
+    path_or_identifier: data/raw/bootstrap_corpus.txt
+    license: in-repo (VEYRA project)
+    language: en
+    text_column: text
+    file_format: txt
+    sampling_weight: 0.10
+    min_chars: 20
+    max_chars: 200000
+    filter_duplicates: true
+
+  - name: fineweb_edu
+    source_type: local
+    path_or_identifier: data/raw/fineweb_edu.jsonl
+    license: ODC-By 1.0
+    language: en
+    text_column: text
+    file_format: jsonl
+    sampling_weight: 0.30
+    min_chars: 50
+    max_chars: 100000
+    filter_duplicates: true
+
+  - name: cosmopedia
+    source_type: local
+    path_or_identifier: data/raw/cosmopedia.jsonl
+    license: Apache 2.0
+    language: en
+    text_column: text
+    file_format: jsonl
+    sampling_weight: 0.20
+    min_chars: 50
+    max_chars: 100000
+    filter_duplicates: true
+
+  - name: finemath
+    source_type: local
+    path_or_identifier: data/raw/finemath.jsonl
+    license: ODC-By 1.0
+    language: en
+    text_column: text
+    file_format: jsonl
+    sampling_weight: 0.15
+    min_chars: 30
+    max_chars: 100000
+    filter_duplicates: true
+
+  - name: the_stack
+    source_type: local
+    path_or_identifier: data/raw/the_stack.jsonl
+    license: Permissive (MIT/Apache/BSD)
+    language: en
+    text_column: text
+    file_format: jsonl
+    sampling_weight: 0.15
+    min_chars: 30
+    max_chars: 100000
+    filter_duplicates: true
+
+  - name: dolma_sample
+    source_type: local
+    path_or_identifier: data/raw/dolma_sample.jsonl
+    license: Open Data Commons
+    language: en
+    text_column: text
+    file_format: jsonl
+    sampling_weight: 0.10
+    min_chars: 50
+    max_chars: 100000
+    filter_duplicates: true

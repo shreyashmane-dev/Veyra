@@ -135,9 +135,19 @@ class CheckpointManager:
                 state_dict[k] = v
 
         # Estimate required disk space before writing so we prune stale rolling files first.
+        def _extra_tensor_bytes(obj: Any) -> int:
+            if torch.is_tensor(obj):
+                return int(obj.numel() * obj.element_size())
+            if isinstance(obj, dict):
+                return sum(_extra_tensor_bytes(v) for v in obj.values())
+            if isinstance(obj, (list, tuple)):
+                return sum(_extra_tensor_bytes(v) for v in obj)
+            return 0
+
         param_bytes = sum(t.numel() * t.element_size() for t in state_dict.values())
         opt_bytes = (model.get_num_params() * 8) if optimizer is not None else 0
-        estimated_bytes = int((param_bytes + opt_bytes) * 1.05) + 64 * 1024 * 1024
+        extra_bytes = _extra_tensor_bytes(extra) if extra else 0
+        estimated_bytes = int((param_bytes + opt_bytes + extra_bytes) * 1.05) + 64 * 1024 * 1024
         if tag is None:
             self._prune_old_step_checkpoints(max_to_keep=max(0, max_to_keep - 1))
         try:
@@ -252,20 +262,34 @@ class CheckpointManager:
             if precision == "float16"
             else (torch.bfloat16 if precision == "bfloat16" else torch.float32)
         )
+        # Training-only MTP blocks are stripped from inference exports so the
+        # exported model has no dead prediction-head parameters.
+        config_dict = model_config.to_dict()
+        strip_mtp = int(config_dict.get("mtp_num_heads", 0) or 0) > 0
+        if strip_mtp:
+            config_dict = dict(config_dict)
+            config_dict["mtp_num_heads"] = 0
         state_dict = {}
         for k, v in model.state_dict().items():
+            if strip_mtp and (k.startswith("mtp_blocks.") or k.startswith("mtp_heads.")):
+                continue
             if torch.is_floating_point(v):
                 state_dict[k] = v.to(dtype=target_dtype, device="cpu")
             else:
                 state_dict[k] = v.cpu()
 
+        total_parameters = (
+            ModelConfig.from_dict(config_dict).calculate_parameter_count()["total"]
+            if strip_mtp
+            else model.get_num_params()
+        )
         payload = {
             "format_version": 2,
-            "model_config": model_config.to_dict(),
+            "model_config": config_dict,
             "model_state_dict": state_dict,
             "precision": precision,
             "exported_at": datetime.now(timezone.utc).isoformat(),
-            "total_parameters": model.get_num_params(),
+            "total_parameters": total_parameters,
             "type": "inference_export",
         }
         tmp = out.parent / f".tmp_{out.name}"

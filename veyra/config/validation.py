@@ -104,6 +104,12 @@ class ConfigValidator:
                     result["errors"].append("max_steps must be >= 0")
                 if cfg.precision not in {"float32", "float16", "bfloat16"}:
                     result["errors"].append("precision must be float32, float16, or bfloat16")
+                if not (0.0 < cfg.ema_decay < 1.0):
+                    result["errors"].append("ema_decay must satisfy 0 < ema_decay < 1")
+                if cfg.gradient_noise_interval < 1:
+                    result["errors"].append("gradient_noise_interval must be >= 1")
+                if cfg.gradient_noise_probe_elements < 1:
+                    result["errors"].append("gradient_noise_probe_elements must be >= 1")
                 if not Path(cfg.model_config_path).exists():
                     result["warnings"].append(f"model_config_path not found: {cfg.model_config_path}")
                 if not Path(cfg.dataset_dir).exists():

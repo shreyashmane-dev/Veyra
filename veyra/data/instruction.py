@@ -156,6 +156,13 @@ class InstructionDataset(Dataset):
                 cut = min(excess, max(0, first_target - 1))
                 input_ids = [input_ids[0]] + input_ids[1 + cut :]
                 labels = [-100] + labels[1 + cut :]
+            # Multi-turn dialogs can still exceed max_length when targets span
+            # multiple turns after first_target; enforce hard cap cleanly.
+            if len(input_ids) > self.max_length:
+                input_ids = input_ids[: self.max_length]
+                labels = labels[: self.max_length]
+            if all(label == -100 for label in labels[1:]):
+                return None
 
         # Causal LM shift: model predicts next token.
         input_ids = input_ids[:-1]

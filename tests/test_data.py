@@ -177,6 +177,22 @@ class TestDatasetPipeline(unittest.TestCase):
         self.assertEqual(stats["truncated"], 1)
         self.assertGreater(stats["assistant_token_ratio"], 0.0)
 
+        # Multi-turn dialog whose total tokens exceed max_length even though
+        # assistant target count alone is < max_length must still be hard-capped.
+        multi_turn = {
+            "messages": [
+                {"role": "user", "content": "word " * 10},
+                {"role": "assistant", "content": "ans1"},
+                {"role": "user", "content": "filler " * 40},
+                {"role": "assistant", "content": "ans2"},
+            ]
+        }
+        mt_ds = InstructionDataset([multi_turn], tokenizer=self.tokenizer, max_length=24)
+        self.assertEqual(len(mt_ds), 1)
+        item = mt_ds[0]
+        self.assertEqual(item["input_ids"].shape[0], 23)
+        self.assertEqual(item["labels"].shape[0], 23)
+
 
 if __name__ == "__main__":
     unittest.main()
